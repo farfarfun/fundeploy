@@ -953,16 +953,34 @@ pub trait Upstream {
         let spec = self.spec();
         let mut card = ui::Card::new(&spec.name).section("包");
 
+        struct ProbeRow {
+            ver: Option<String>,
+            src: String,
+            warn: Option<String>,
+        }
         let pkgs = by_package(spec);
-        let probed: Vec<Result<(Option<String>, String)>> = par::map(&pkgs, par::JOBS, |c| {
+        let probed: Vec<Result<ProbeRow>> = par::map(&pkgs, par::JOBS, |c| {
             let inst = installer(c)?;
-            Ok(inst.status_probe())
+            let (ver, src) = inst.status_probe();
+            // 仅已安装时展示遮挡/多副本告警；未安装时卡片本身已标「未安装」。
+            let warn = ver.is_some().then(|| inst.shadow_warning()).flatten();
+            Ok(ProbeRow { ver, src, warn })
         });
+        let mut warnings = Vec::new();
         for (c, res) in pkgs.iter().zip(probed) {
             let name = package_label(spec, c);
             card = match res {
-                Ok((Some(v), src)) => card.row(&name, format!("{v} · {src}")),
-                Ok((None, _)) => card.row_state(&name, ui::State::Idle, "未安装"),
+                Ok(ProbeRow {
+                    ver: Some(v),
+                    src,
+                    warn,
+                }) => {
+                    if let Some(w) = warn {
+                        warnings.push(w);
+                    }
+                    card.row(&name, format!("{v} · {src}"))
+                }
+                Ok(ProbeRow { ver: None, .. }) => card.row_state(&name, ui::State::Idle, "未安装"),
                 Err(e) => card.row_state(&name, ui::State::Down, format!("查不到（{e}）")),
             };
         }
@@ -1028,6 +1046,11 @@ pub trait Upstream {
             (u, n) => (ui::State::Partial, format!("部分 {u}/{n}")),
         };
         card.badge(bst, blabel).print();
+
+        for w in warnings {
+            ui::blank();
+            ui::warn(w);
+        }
 
         for c in delegated {
             ui::blank();

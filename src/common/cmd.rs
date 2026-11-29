@@ -451,6 +451,35 @@ pub fn find(name: &str) -> Option<String> {
     lookup(name).map(|p| p.to_string_lossy().into_owned())
 }
 
+/// 按 PATH 顺序列出所有同名的可执行文件（按真实路径去重）。
+///
+/// 同一个目录在 PATH 里重复出现，或者 `/bin` 与 `/usr/bin` 这类目录软链指向同一文件，
+/// 不算「多份安装」；只有落到不同真实路径上的副本才会同时返回。
+pub fn find_all(name: &str) -> Vec<PathBuf> {
+    if name.contains('/') {
+        let p = PathBuf::from(name);
+        return executable_file(&p).then_some(p).into_iter().collect();
+    }
+    let Some(paths) = std::env::var_os("PATH") else {
+        return Vec::new();
+    };
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for dir in std::env::split_paths(&paths).filter(|d| !d.as_os_str().is_empty()) {
+        let p = dir.join(name);
+        if !executable_file(&p) {
+            continue;
+        }
+        let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen.contains(&canon) {
+            continue;
+        }
+        seen.push(canon);
+        out.push(p);
+    }
+    out
+}
+
 /// 在 PATH 上找一个可执行文件。
 ///
 /// 自己写而不是用 `which` crate：整个项目只用到它的这一个功能（上面那两个函数），

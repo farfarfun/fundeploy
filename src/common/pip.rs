@@ -1,12 +1,18 @@
 //! Python 包的安装与查询。
 //!
 //! 这里要处理的核心难点是**同一个包可能被装成两份**：一份由 `uv tool`
-//! 装在工具 venv 里，一份由 `pip` 装在某个解释器的 site-packages 里。两份并存时
-//! 实际跑哪个完全由 PATH 顺序决定，于是会出现「升级成功、行为没变」——升的是
-//! 没人跑的那份。所以这一层的所有操作都围绕一个原则：
+//! 装在独立工具 venv 里，一份由 `pip` / `uv pip` 装在虚拟环境（如 `~/opt/py312`）的
+//! site-packages 里。两份并存时实际跑哪个完全由 PATH 顺序决定，于是会出现
+//! 「升级成功、行为没变」——升的是没人跑的那份。所以这一层围绕三条原则：
 //!
-//! **安装统一用 `uv pip install`，已有 CLI 就继续装进它所在的解释器。**
-//! 旧的 `uv tool` 环境保留，只在查询来源和卸载时识别它。
+//! 1. **常规安装统一用 `uv pip install`**：已有 CLI 钉住它所在的解释器；首次安装时
+//!    若未激活 `VIRTUAL_ENV`，自动复用 PATH 上本身位于虚拟环境里的 `python3`/`python`
+//!    （同级上级目录含 `pyvenv.cfg`），避免直接撞上 `No virtual environment found`。
+//! 2. **旧的 `uv tool` 环境精准识别**：仅当 PATH 上实际命中的 CLI 真的落在含
+//!    `uv-receipt.toml` 的工具 venv 下时才视为 `Mode::UvTool`，升降级走 `uv tool install`
+//!    以同步维护 receipt 和 `~/.local/bin` 入口软链，不再绕过 `uv tool` 硬写其内部 venv。
+//! 3. **多副本遮挡必报**：检测 PATH 上全部同名副本及 `uv tool` 版本差异，在安装与
+//!    状态查询时明确指出哪一份遮住了哪一份。
 
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -16,9 +22,9 @@ use super::cmd;
 /// 已有安装的来源。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
-    /// 旧的 `uv tool` 独立工具 venv。
+    /// `uv tool` 独立工具 venv。
     UvTool,
-    /// 常规 pip 路线（可能经由 uv pip，也可能是解释器自带的 pip）。
+    /// 常规 pip 路线（经由 `uv pip` 或解释器自带的 pip）。
     Pip,
 }
 
@@ -53,18 +59,28 @@ impl PipPkg {
         &self.cli
     }
 
-    /// 识别已有安装，供状态查询和卸载使用。
+    /// 识别当前生效安装的来源，供状态查询和卸载使用。
+    ///
+    /// 以 PATH 上实际命中的 CLI 归属为准：若它落在 `uv tool` 环境里（含
+    /// `uv-receipt.toml`）才是 `Mode::UvTool`；落在普通 venv 里即使机器上残留着一份
+    /// 旧 `uv tool`，当前生效的仍然是 `Mode::Pip`。仅当 CLI 不在 PATH 上时才退回查
+    /// `uv tool list`。
     pub fn mode(&self) -> Mode {
-        if self.explicit_pip.is_some() {
+        if self.explicit_pip.is_some() || !cmd::has("uv") {
             return Mode::Pip;
         }
-        if !cmd::has("uv") {
-            return Mode::Pip;
+        if let Some(py) = self.cli_python() {
+            return if is_uv_tool_python(&py) {
+                Mode::UvTool
+            } else {
+                Mode::Pip
+            };
         }
         if self.uv_tool_version().is_some() {
-            return Mode::UvTool;
+            Mode::UvTool
+        } else {
+            Mode::Pip
         }
-        Mode::Pip
     }
 
     /// 拼安装 spec。`version` 为 None 表示最新版。
@@ -75,30 +91,56 @@ impl PipPkg {
         }
     }
 
-    /// 用 uv pip 安装；不钉版本时加 -U，指定版本也支持回退。
+    /// 安装或升级：常规环境走 `uv pip install`，`uv tool` 环境走 `uv tool install`。
     pub fn install(&self, version: Option<&str>) -> Result<()> {
         let spec = self.spec(version);
         let pinned = version.is_some_and(|v| !v.is_empty());
+        let uv = cmd::require("uv", "可先运行 `fundeploy dev uv install`")?;
+
+        // 显式指定了 pip 入口时只认它的解释器；否则先看 PATH 上已装的 CLI。
+        let cli_py = if self.explicit_pip.is_none() {
+            self.cli_python()
+        } else {
+            None
+        };
+
+        // PATH 命中的就是 `uv tool` 环境时，走 `uv tool install` 才能同步更新
+        // `uv-receipt.toml` 与 `~/.local/bin` 入口软链，避免环境元数据与实际包漂移。
+        if cli_py.as_deref().is_some_and(is_uv_tool_python) {
+            let flag = if pinned { "--force" } else { "--upgrade" };
+            return cmd::run([uv.as_str(), "tool", "install", flag, &spec]);
+        }
 
         // 已有安装时钉住它所在的解释器：`uv pip` 自己探测出来的环境未必是同一个，
-        // 装进别的环境等于升级了一份没人跑的副本。
-        let uv = cmd::require("uv", "可先运行 `fundeploy dev uv install`")?;
+        // 装进别的环境等于升级了一份没人跑的副本。首次安装则优先复用 PATH 上本身
+        // 位于虚拟环境里的 python（例如 `~/opt/py312/bin/python3`），不必强制手动 activate。
         let py = if let Some(pip) = &self.explicit_pip {
             let head = read_first_line(Path::new(pip))
                 .with_context(|| format!("读不到 pip 入口的解释器: {pip}"))?;
             Some(parse_shebang_python(&head).context("pip 入口没有绝对路径解释器")?)
         } else {
-            self.cli_python()
+            cli_py.or_else(discover_venv_python)
         };
         let mut args = vec![uv, "pip".into(), "install".into(), spec];
-        if let Some(p) = py {
+        if let Some(p) = &py {
             args.push("--python".into());
             args.push(p.to_string_lossy().into_owned());
         }
         if !pinned {
             args.push("-U".into());
         }
-        cmd::run(args)
+        let res = cmd::run(args);
+        if res.is_err()
+            && py.is_none()
+            && std::env::var_os("VIRTUAL_ENV").is_none_or(|v| v.is_empty())
+        {
+            return res.context(
+                "未检测到已激活或位于 PATH 上的 Python 虚拟环境；\
+                 可先激活虚拟环境（如 `source ~/opt/py312/bin/activate`），\
+                 或运行 `fundeploy dev python install` 创建环境后把其 bin 目录加入 PATH",
+            );
+        }
+        res
     }
 
     /// 卸。返回是否确实执行了一次成功的卸载。
@@ -163,16 +205,11 @@ impl PipPkg {
     /// pip 装的指向对应 venv。拿不到解释器路径时返回 None。
     pub fn cli_python(&self) -> Option<PathBuf> {
         let cli = cmd::find(&self.cli)?;
-        let head = read_first_line(Path::new(&cli))?;
-        parse_shebang_python(&head)
+        cli_python_of(Path::new(&cli))
     }
 
-    /// PATH 上实际会跑到的那份的版本。
-    ///
-    /// 问解释器要包元数据，而不是跑 `--version`：后者由上游自己实现，
-    /// 格式不统一，而且有些包根本没有 `--version`。
-    pub fn version_on_path(&self) -> Option<String> {
-        let py = self.cli_python()?;
+    /// 问指定解释器这个包的元数据版本。
+    fn version_for_python(&self, py: &Path) -> Option<String> {
         // 通过 argv[1] 传包名而不是字符串插值，避免特殊字符影响脚本语法。
         const SCRIPT: &str = "import importlib.metadata as m, sys\n\
              try: print(m.version(sys.argv[1]))\n\
@@ -182,11 +219,28 @@ impl PipPkg {
         (!v.is_empty()).then(|| v.to_string())
     }
 
+    /// PATH 上实际会跑到的那份的版本。
+    ///
+    /// 问解释器要包元数据，而不是跑 `--version`：后者由上游自己实现，
+    /// 格式不统一，而且有些包根本没有 `--version`。
+    pub fn version_on_path(&self) -> Option<String> {
+        let py = self.cli_python()?;
+        self.version_for_python(&py)
+    }
+
     /// 一次探出版本和来源模式，避免 status 路径里重复执行 `uv tool list`。
     pub fn probe_status(&self) -> (Option<String>, Mode) {
-        let on_path = self.version_on_path();
         if self.explicit_pip.is_some() || !cmd::has("uv") {
-            return (on_path, Mode::Pip);
+            return (self.version_on_path(), Mode::Pip);
+        }
+        if let Some(py) = self.cli_python() {
+            let ver = self.version_for_python(&py);
+            let mode = if is_uv_tool_python(&py) {
+                Mode::UvTool
+            } else {
+                Mode::Pip
+            };
+            return (ver, mode);
         }
         let uv_ver = self.uv_tool_version();
         let mode = if uv_ver.is_some() {
@@ -194,7 +248,7 @@ impl PipPkg {
         } else {
             Mode::Pip
         };
-        (on_path.or(uv_ver), mode)
+        (uv_ver, mode)
     }
 
     /// 优先报告实际运行和升级的那份；CLI 不在 PATH 时兼容旧工具环境。
@@ -202,12 +256,16 @@ impl PipPkg {
         self.version_on_path().or_else(|| self.uv_tool_version())
     }
 
-    /// 装完核对 CLI 是否可用，以及是否存在不同版本的旧工具环境。
+    /// 核对 CLI 是否在 PATH 上，以及是否存在多份副本相互遮挡。
     ///
-    /// 返回 Some(警告文案) 表示检出了问题。两种情况：
-    /// CLI 根本不在 PATH 上，或者 PATH 上那份和旧工具环境的版本不一致。
+    /// 返回 Some(警告文案) 表示检出了问题，覆盖三种情况：
+    /// 1. CLI 根本不在 PATH 上；
+    /// 2. PATH 上存在多个不同真实路径的同名 CLI（例如 `~/.local/bin` 的旧 `uv tool`
+    ///    副本遮住了 `~/opt/py312/bin` 里的副本）；
+    /// 3. 机器上残留的 `uv tool` 环境版本与 PATH 上实际生效的版本不一致。
     pub fn shadow_warning(&self) -> Option<String> {
-        let Some(cli_path) = cmd::find(&self.cli) else {
+        let copies = cmd::find_all(&self.cli);
+        let Some(active) = copies.first() else {
             return Some(format!(
                 "{pkg} 已安装，但 {cli} 不在 PATH 上。\n\
                  请激活安装时使用的虚拟环境，或把它的 bin 目录加进 PATH。",
@@ -216,17 +274,102 @@ impl PipPkg {
             ));
         };
 
+        let active_py = cli_python_of(active);
+        let on_path = active_py
+            .as_deref()
+            .and_then(|py| self.version_for_python(py));
+
+        if copies.len() > 1 {
+            let fmt_copy = |p: &Path, ver: Option<String>, is_tool: bool| {
+                let mut tags = Vec::new();
+                if let Some(v) = ver {
+                    tags.push(v);
+                }
+                if is_tool {
+                    tags.push("uv tool".to_string());
+                }
+                if tags.is_empty() {
+                    p.display().to_string()
+                } else {
+                    format!("{}（{}）", p.display(), tags.join(" · "))
+                }
+            };
+            let active_is_tool = active_py.as_deref().is_some_and(is_uv_tool_python);
+            let active_desc = fmt_copy(active, on_path, active_is_tool);
+            let shadowed: Vec<String> = copies[1..]
+                .iter()
+                .map(|p| {
+                    let py = cli_python_of(p);
+                    let v = py.as_deref().and_then(|py| self.version_for_python(py));
+                    let tool = py.as_deref().is_some_and(is_uv_tool_python);
+                    format!("  - {}", fmt_copy(p, v, tool))
+                })
+                .collect();
+            let mut msg = format!(
+                "PATH 上存在多个 {cli}，实际生效的是 {active_desc}，遮住了：\n{}\n\
+                 建议只保留一份，避免升级和实际运行的版本不一致。",
+                shadowed.join("\n"),
+                cli = self.cli,
+            );
+            if active_is_tool {
+                msg.push_str(&format!(
+                    "\n若要统一迁到虚拟环境，可执行: uv tool uninstall {}",
+                    self.pkg
+                ));
+            }
+            return Some(msg);
+        }
+
         let managed = self.uv_tool_version()?;
-        let on_path = self.version_on_path()?;
+        let on_path = on_path?;
         if managed == on_path {
             return None;
         }
         Some(format!(
-            "uv tool 环境里的 {pkg} 是 {managed}，但 PATH 上的 {cli_path} 是 {on_path}。\n\
+            "uv tool 环境里的 {pkg} 是 {managed}，但 PATH 上的 {} 是 {on_path}。\n\
              机器上有第二份安装把它遮住了，先卸掉多余的那份（或调整 PATH）再重试。",
+            active.display(),
             pkg = self.pkg,
         ))
     }
+}
+
+/// 从指定 CLI 入口脚本的 shebang 读出解释器路径。
+fn cli_python_of(cli: &Path) -> Option<PathBuf> {
+    let head = read_first_line(cli)?;
+    parse_shebang_python(&head)
+}
+
+/// 解释器是否位于 Python 虚拟环境内（`<venv>/bin/python*` 对应 `<venv>/pyvenv.cfg`）。
+fn is_venv_python(py: &Path) -> bool {
+    py.parent()
+        .and_then(Path::parent)
+        .is_some_and(|root| root.join("pyvenv.cfg").is_file())
+}
+
+/// 解释器是否位于 `uv tool` 管理的独立工具 venv 内（含 `uv-receipt.toml`）。
+fn is_uv_tool_python(py: &Path) -> bool {
+    py.parent()
+        .and_then(Path::parent)
+        .is_some_and(|root| root.join("uv-receipt.toml").is_file())
+}
+
+/// 首次安装且未显式激活 `VIRTUAL_ENV` 时，从 PATH 上找一个本身处于 venv 的 python。
+///
+/// 不会选中系统 `/usr/bin/python3`（它没有 `pyvenv.cfg`），避免误改系统环境；
+/// 若用户已把 `~/opt/py312/bin` 放进 PATH，就能直接装进去，不必每次手动 `source activate`。
+fn discover_venv_python() -> Option<PathBuf> {
+    if std::env::var_os("VIRTUAL_ENV").is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    for name in ["python3", "python"] {
+        for candidate in cmd::find_all(name) {
+            if is_venv_python(&candidate) && !is_uv_tool_python(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 /// 读文件第一行。读不到（文件不存在、是二进制、无权限）返回 None。
@@ -323,6 +466,28 @@ mod tests {
     fn 空字符串的显式_pip_当作没给() {
         let pkg = p("foo").with_explicit_pip(Some(""));
         assert!(pkg.explicit_pip.is_none());
+    }
+
+    #[test]
+    fn 识别_venv_和_uv_tool_解释器() {
+        let dir = tempfile::tempdir().unwrap();
+        let venv_py = dir.path().join("py312/bin/python3");
+        std::fs::create_dir_all(venv_py.parent().unwrap()).unwrap();
+        std::fs::write(dir.path().join("py312/pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        assert!(is_venv_python(&venv_py));
+        assert!(!is_uv_tool_python(&venv_py));
+
+        let tool_py = dir.path().join("tool/bin/python3");
+        std::fs::create_dir_all(tool_py.parent().unwrap()).unwrap();
+        std::fs::write(dir.path().join("tool/pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        std::fs::write(dir.path().join("tool/uv-receipt.toml"), "[tool]\n").unwrap();
+        assert!(is_venv_python(&tool_py));
+        assert!(is_uv_tool_python(&tool_py));
+
+        let sys_py = dir.path().join("sys/bin/python3");
+        std::fs::create_dir_all(sys_py.parent().unwrap()).unwrap();
+        assert!(!is_venv_python(&sys_py));
+        assert!(!is_uv_tool_python(&sys_py));
     }
 
     #[test]

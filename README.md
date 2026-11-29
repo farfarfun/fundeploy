@@ -160,9 +160,11 @@ fundeploy service funread status
 每个服务都是这套动作：`install`、`upgrade`、`rollback <版本>`、`start`、`run`（前台）、
 `stop`、`restart`、`status`、`uninstall`。
 
-Python 包统一通过 `uv pip install` 安装和升级。已有 CLI 时复用它对应的 Python
-环境（包括以前由 `uv tool` 创建的环境）；首次安装使用 uv 找到的虚拟环境，请先激活
-目标环境，例如 `source ~/opt/py312/bin/activate`。旧的 `uv tool` 环境不会自动迁移。
+Python 包默认通过 `uv pip install` 安装和升级：已有 CLI 时复用它对应的 Python
+环境；若当前生效的是历史 `uv tool` 安装，则走 `uv tool install` 以同步更新入口与
+元数据；首次安装时自动选用已激活环境或 `PATH` 中位于虚拟环境内的 `python3`
+（例如已加入 PATH 的 `~/opt/py312/bin`）。若 `PATH` 上存在多个同名副本，状态与
+安装结果会提示遮挡关系。
 
 | 服务 | 说明 |
 | --- | --- |
@@ -271,7 +273,7 @@ fundeploy source pip reset    # 恢复官方源
 fundeploy source pip add 自己的源 https://...
 ```
 
-覆盖 `pip`（pip / uv / poetry / pdm 共用这份配置）、`npm`（pnpm / yarn / bun 共用）、
+覆盖 `pip`（同步写入 `pip.conf` 与 `uv.toml`，pip / uv / poetry / pdm 全生效）、`npm`（pnpm / yarn / bun 共用）、
 `brew`（配方 API、bottle 二进制、brew 仓库三处一起换）、`cargo`、`go`。
 
 ### 工具 `fundeploy tool`
@@ -363,13 +365,13 @@ src/
   source/    换源
   ai/        AI 命令行
   doctor/    诊断
-  cli.rs     命令行解析与分发
+  cli/       命令行解析、分发与交互菜单
 packaging/   .deb 打包脚本
 install.sh   装机脚本
 ```
 
 核心约定是**差异是数据，不是逻辑**：生命周期只写一遍，每个具体的服务/工具退化成一份
-声明。加一个 PyPI + npm 的前后端服务通常只需要往 `src/service/registry.rs` 里加十几行。
+声明。加一个 PyPI + npm 的前后端服务通常只需要往 `src/service/registry/upstream.rs` 里加十几行并在 `src/service/registry/mod.rs` 登记。
 装不进这套形状的（Paperclip 要直驱上游 CLI）才单独实现 trait。
 
 发布：改 `Cargo.toml` 里的 `version`，提交，推同版本的 tag（`v0.3.1`）。CI 会核对 tag
