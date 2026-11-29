@@ -3,6 +3,18 @@
 版本号以 `Cargo.toml` 里的 `version` 为准；发布由推同版本的 `v*` tag 触发（见
 `.github/workflows/release.yml`），因此「有 tag ＝ 已发布」。
 
+## [0.3.37] - 2026-11-30
+
+### 修复
+
+- 统一修复 Python 包安装与升级流程：通过 `uv-receipt.toml` 精准判定当前生效 CLI 是否属于历史 `uv tool` 环境（是则走 `uv tool install --upgrade` / `--force` 以同步更新入口与 receipt），首次安装时在未手动 `activate` 的情况下自动选用 `PATH` 上位于虚拟环境内（含 `pyvenv.cfg`）的 `python3`。
+- 增强 `PATH` 多副本遮挡检测并在 `fundeploy service <服务> status` 中透出告警，明确列出当前生效副本与被遮挡副本（含 `uv tool` 迁移指引）。
+- `fundeploy source pip` 在切换或重置镜像源时同步维护 `~/.config/uv/uv.toml`（保留原有注释、私有源与手写默认源，明文 HTTP 同步维护 `allow-insecure-host`），使 `uv pip` 换源真正生效。
+
+### 改进
+
+- 模块化拆分 `src/cli/`、`src/service/registry/` 与 `src/service/paperclip/` 的大文件，降低单文件维护复杂度。
+
 ## [0.3.36] - 2026-11-24
 
 ### 改进
