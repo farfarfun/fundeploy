@@ -57,7 +57,7 @@ impl Installer {
     fn install(&self, version: Option<&str>) -> Result<()> {
         match self {
             Installer::Pip(p) => p.install(version),
-            Installer::Npm { npm, pkg, .. } => npm.install_global(&npm.spec(pkg, version)),
+            Installer::Npm { npm, pkg, .. } => npm.install_package(pkg, version),
         }
     }
 

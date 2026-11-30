@@ -8,8 +8,10 @@
 use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use url::Url;
 
 use super::{cmd, par};
+use crate::ui;
 
 /// 解析到的 npm 系工具。pnpm 与 npm 的全局安装子命令不同名，所以要记住是哪个。
 #[derive(Debug, Clone)]
@@ -132,19 +134,45 @@ impl Npm {
         self
     }
 
-    fn registry_args(&self) -> Result<Vec<String>> {
+    fn config_get(&self, key: &str) -> Option<String> {
+        let value = cmd::capture([self.bin_str().as_str(), "config", "get", key]).ok()?;
+        if matches!(value.as_str(), "" | "undefined" | "null") {
+            return None;
+        }
+        Some(value)
+    }
+
+    fn resolve_scoped_registry(&self) -> Result<Option<String>> {
         let Some(scope) = &self.registry_scope else {
-            return Ok(vec![]);
+            return Ok(None);
         };
         if let Some(cached) = self.resolved_registry.get() {
-            return Ok(vec!["--registry".into(), cached.clone()]);
+            return Ok(Some(cached.clone()));
         }
         let key = format!("{scope}:registry");
-        let registry = cmd::capture([self.bin_str().as_str(), "config", "get", &key])?;
-        if matches!(registry.as_str(), "" | "undefined" | "null") {
+        let Some(registry) = self.config_get(&key) else {
             bail!("未配置 {key}，请先在 npm/pnpm 配置中设置该私有源。");
-        }
+        };
         let _ = self.resolved_registry.set(registry.clone());
+        Ok(Some(registry))
+    }
+
+    fn effective_registry(&self, pkg: &str) -> Result<Option<String>> {
+        if self.registry_scope.is_some() {
+            return self.resolve_scoped_registry();
+        }
+        if let Some(scope) = pkg_scope(pkg) {
+            if let Some(reg) = self.config_get(&format!("{scope}:registry")) {
+                return Ok(Some(reg));
+            }
+        }
+        Ok(self.config_get("registry"))
+    }
+
+    fn registry_args(&self) -> Result<Vec<String>> {
+        let Some(registry) = self.resolve_scoped_registry()? else {
+            return Ok(vec![]);
+        };
         // pnpm 12 不读取 npm_config_registry，显式参数兼容 npm 和 pnpm。
         Ok(vec!["--registry".into(), registry])
     }
@@ -161,12 +189,57 @@ impl Npm {
         self.bin.to_string_lossy().into_owned()
     }
 
-    /// 装一个全局包。`spec` 形如 `pkg@1.2.3`。
+    /// 装一个全局包。`spec` 形如 `pkg@1.2.3`，也可以是 tarball 地址。
     pub fn install_global(&self, spec: &str) -> Result<()> {
+        self.install_global_with_env(spec, &[])
+    }
+
+    fn install_global_with_env(&self, target: &str, env: &[cmd::EnvEdit]) -> Result<()> {
         let sub = if self.is_pnpm { "add" } else { "install" };
-        let mut args = vec![self.bin_str(), sub.into(), "-g".into(), spec.into()];
+        let mut args = vec![self.bin_str(), sub.into(), "-g".into(), target.into()];
         args.extend(self.registry_args()?);
-        cmd::run(args)
+        cmd::run_with(args, env)
+    }
+
+    /// 安装或换装指定版本的全局包（安装、升级、回滚共用）。
+    ///
+    /// 部分私有仓库在 HTTPS registry 下仍会返回同主机、同路径的 HTTP `dist.tarball`，
+    /// 在禁连明文 80 端口的环境里会导致 tarball 下载超时。这里仅对与受信任 HTTPS
+    /// registry 同主机且位于其路径前缀下的 HTTP tarball 改写为同路径 HTTPS，不改写
+    /// 任意第三方地址；装完后核对已安装版本确与目标版本一致。
+    pub fn install_package(&self, pkg: &str, version: Option<&str>) -> Result<()> {
+        let effective_registry = self.effective_registry(pkg)?;
+        let (spec, expected_version) = self.spec_with_version(pkg, version);
+
+        let https_tarball = effective_registry.as_deref().and_then(|registry| {
+            let tarball = self.tarball_url(&spec)?;
+            rewrite_trusted_http_tarball(&tarball, registry)
+        });
+
+        if let Some(tarball_url) = https_tarball {
+            ui::info(format!(
+                "仓库元数据返回了 HTTP tarball，改用同路径 HTTPS 地址安装 {spec}。"
+            ));
+            // npm 12 默认禁止直接安装 remote tarball URL（EALLOWREMOTE），
+            // 仅在本次已校验的受信任 HTTPS tarball 安装时放开。
+            let env: Vec<cmd::EnvEdit> = if self.is_pnpm {
+                vec![]
+            } else {
+                vec![("npm_config_allow_remote".into(), Some("all".into()))]
+            };
+            self.install_global_with_env(&tarball_url, &env)?;
+        } else {
+            self.install_global(&spec)?;
+        }
+
+        if let Some(want) = expected_version.as_deref() {
+            match self.installed_version(pkg) {
+                Some(actual) if actual == want => {}
+                Some(actual) => bail!("{pkg} 安装后版本不一致：期望 {want}，实际为 {actual}"),
+                None => bail!("{pkg} 安装命令已返回成功，但未查到已安装的 {want} 版本"),
+            }
+        }
+        Ok(())
     }
 
     /// 卸一个全局包。失败不报错，只返回 false——卸载时包本来就可能不在。
@@ -179,14 +252,25 @@ impl Npm {
 
     /// registry 上的最新版本号。查不到返回 None。
     pub fn latest_version(&self, pkg: &str) -> Option<String> {
-        let mut args = vec![self.bin_str(), "view".into(), pkg.into(), "version".into()];
+        self.view_field(pkg, "version")
+    }
+
+    /// 查询指定包/版本元数据里的 `dist.tarball`。
+    fn tarball_url(&self, spec: &str) -> Option<String> {
+        self.view_field(spec, "dist.tarball")
+            .map(|s| s.trim_matches(['"', '\'']).to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn view_field(&self, spec: &str, field: &str) -> Option<String> {
+        let mut args = vec![self.bin_str(), "view".into(), spec.into(), field.into()];
         args.extend(self.registry_args().ok()?);
         let out = cmd::try_run(args).ok()?;
         if !out.success() {
             return None;
         }
         // `view` 在某些 registry 上会多打几行（比如 deprecation 警告走了 stdout），
-        // 版本号是最后一行。
+        // 目标字段值在最后一行。
         out.stdout
             .lines()
             .rev()
@@ -195,19 +279,26 @@ impl Npm {
             .map(str::to_string)
     }
 
-    /// 拼安装用的 spec。
+    /// 拼安装用的 spec，同时返回已确定的目标版本号（用于安装后校验）。
     ///
     /// `version` 为 None（要最新版）时**先把具体版本号查出来再按精确版本装**，
     /// 不直接用 `@latest`：pnpm 的 dist-tag 解析缓存偶发会命中过期记录，装出比
     /// latest 旧的版本——即使此刻 `view` 已经能查到新版本号。查不到才退回 `@latest`。
-    pub fn spec(&self, pkg: &str, version: Option<&str>) -> String {
-        match version.filter(|v| !v.is_empty()) {
-            Some(v) => format!("{pkg}@{}", v.trim_start_matches('v')),
+    fn spec_with_version(&self, pkg: &str, version: Option<&str>) -> (String, Option<String>) {
+        let explicit = version
+            .map(|v| v.trim().trim_start_matches(['v', 'V']))
+            .filter(|v| !v.is_empty());
+        match explicit {
+            Some(v) => (format!("{pkg}@{v}"), Some(v.to_string())),
             None => match self.latest_version(pkg) {
-                Some(v) => format!("{pkg}@{v}"),
-                None => format!("{pkg}@latest"),
+                Some(v) => (format!("{pkg}@{v}"), Some(v)),
+                None => (format!("{pkg}@latest"), None),
             },
         }
+    }
+
+    pub fn spec(&self, pkg: &str, version: Option<&str>) -> String {
+        self.spec_with_version(pkg, version).0
     }
 
     /// 已装的全局包版本。未安装返回 None。
@@ -223,6 +314,58 @@ impl Npm {
         // 所以这里不看退出码，直接解析。
         parse_ls_json(&out.stdout, pkg)
     }
+}
+
+/// 从包名提取 scope（例如 `@farfarfun/farfarfun-web` → `@farfarfun`）。
+fn pkg_scope(pkg: &str) -> Option<&str> {
+    if !pkg.starts_with('@') {
+        return None;
+    }
+    let (scope, rest) = pkg.split_once('/')?;
+    if scope.len() <= 1 || rest.is_empty() {
+        return None;
+    }
+    Some(scope)
+}
+
+/// 仅当 `tarball` 是 HTTP URL、受信任的 `registry` 是 HTTPS URL、且两者主机一致、
+/// 无自定义端口/内嵌凭据、tarball 路径严格位于 registry 路径前缀下时，将协议改为 HTTPS。
+///
+/// 已有 HTTPS 地址、HTTP registry 或任意第三方主机/越界路径一律返回 `None`，不做改写。
+fn rewrite_trusted_http_tarball(tarball: &str, registry: &str) -> Option<String> {
+    let mut tarball_url = Url::parse(tarball.trim()).ok()?;
+    let registry_url = Url::parse(registry.trim()).ok()?;
+
+    if tarball_url.scheme() != "http" || registry_url.scheme() != "https" {
+        return None;
+    }
+    if !tarball_url.username().is_empty()
+        || tarball_url.password().is_some()
+        || !registry_url.username().is_empty()
+        || registry_url.password().is_some()
+    {
+        return None;
+    }
+    if tarball_url.port().is_some() || registry_url.port().is_some() {
+        return None;
+    }
+    if tarball_url.host().is_none() || tarball_url.host() != registry_url.host() {
+        return None;
+    }
+
+    let reg_path = registry_url.path();
+    let prefix = if reg_path.ends_with('/') {
+        reg_path.to_string()
+    } else {
+        format!("{reg_path}/")
+    };
+    let rel = tarball_url.path().strip_prefix(&prefix)?;
+    if rel.is_empty() || !(rel.ends_with(".tgz") || rel.ends_with(".tar.gz")) {
+        return None;
+    }
+
+    tarball_url.set_scheme("https").ok()?;
+    Some(tarball_url.into())
 }
 
 /// 候选里该用第几个：已经装了这个包的那个，谁都没装就按偏好取第一个。
@@ -403,5 +546,97 @@ mod tests {
         // 会把它当成「在当前目录装依赖」，于是命令成功但包没装到全局。
         assert!(Npm::at(PathBuf::from("/usr/bin/pnpm")).is_pnpm());
         assert!(!Npm::at(PathBuf::from("/usr/bin/npm")).is_pnpm());
+    }
+
+    #[test]
+    fn 提取带_scope_包名的作用域() {
+        assert_eq!(pkg_scope("@farfarfun/farfarfun-web"), Some("@farfarfun"));
+        assert_eq!(pkg_scope("farfarfun-web"), None);
+        assert_eq!(pkg_scope("@/foo"), None);
+        assert_eq!(pkg_scope("@farfarfun/"), None);
+    }
+
+    #[test]
+    fn 受信任仓库返回的_http_tarball_改为同路径_https() {
+        let registry =
+            "https://farfarfun-cn-hangzhou.devops.aliyuncs.com/packages/api/protocol/npm/funnpm/";
+        let http_tarball = "http://farfarfun-cn-hangzhou.devops.aliyuncs.com/packages/api/protocol/npm/funnpm/@farfarfun/farfarfun-web/-/@farfarfun/farfarfun-web-0.1.25.tgz";
+        assert_eq!(
+            rewrite_trusted_http_tarball(http_tarball, registry).as_deref(),
+            Some(
+                "https://farfarfun-cn-hangzhou.devops.aliyuncs.com/packages/api/protocol/npm/funnpm/@farfarfun/farfarfun-web/-/@farfarfun/farfarfun-web-0.1.25.tgz"
+            )
+        );
+
+        // registry 末尾无斜杠时同样匹配，但不会误匹配前缀相似的兄弟路径。
+        let no_slash =
+            "https://farfarfun-cn-hangzhou.devops.aliyuncs.com/packages/api/protocol/npm/funnpm";
+        assert!(rewrite_trusted_http_tarball(http_tarball, no_slash).is_some());
+        let sibling = "http://farfarfun-cn-hangzhou.devops.aliyuncs.com/packages/api/protocol/npm/funnpm-other/@farfarfun/farfarfun-web/-/@farfarfun/farfarfun-web-0.1.25.tgz";
+        assert_eq!(rewrite_trusted_http_tarball(sibling, no_slash), None);
+    }
+
+    #[test]
+    fn 已有_https_或非受信任_tarball_一律不改写() {
+        let registry = "https://private.example/npm/";
+        // 已经是 HTTPS
+        assert_eq!(
+            rewrite_trusted_http_tarball(
+                "https://private.example/npm/@farfarfun/web/-/@farfarfun/web-0.1.25.tgz",
+                registry,
+            ),
+            None
+        );
+        // 第三方主机
+        assert_eq!(
+            rewrite_trusted_http_tarball(
+                "http://third-party.example/npm/@farfarfun/web/-/@farfarfun/web-0.1.25.tgz",
+                registry,
+            ),
+            None
+        );
+        // 同主机但越出仓库路径前缀（含 .. 归一化）
+        assert_eq!(
+            rewrite_trusted_http_tarball(
+                "http://private.example/other/@farfarfun/web-0.1.25.tgz",
+                registry,
+            ),
+            None
+        );
+        assert_eq!(
+            rewrite_trusted_http_tarball(
+                "http://private.example/npm/../other/@farfarfun/web-0.1.25.tgz",
+                registry,
+            ),
+            None
+        );
+        // 配置的 registry 本身不是 HTTPS
+        assert_eq!(
+            rewrite_trusted_http_tarball(
+                "http://private.example/npm/@farfarfun/web/-/@farfarfun/web-0.1.25.tgz",
+                "http://private.example/npm/",
+            ),
+            None
+        );
+        // 自定义端口或内嵌凭据
+        assert_eq!(
+            rewrite_trusted_http_tarball(
+                "http://private.example:8080/npm/@farfarfun/web-0.1.25.tgz",
+                registry,
+            ),
+            None
+        );
+        assert_eq!(
+            rewrite_trusted_http_tarball(
+                "http://user:pass@private.example/npm/@farfarfun/web-0.1.25.tgz",
+                registry,
+            ),
+            None
+        );
+        // 非 tarball 路径
+        assert_eq!(
+            rewrite_trusted_http_tarball("http://private.example/npm/not-a-tarball", registry),
+            None
+        );
     }
 }
