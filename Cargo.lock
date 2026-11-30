@@ -372,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "fundeploy"
-version = "0.3.37"
+version = "0.3.38"
 dependencies = [
  "anyhow",
  "clap",

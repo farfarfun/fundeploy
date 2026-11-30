@@ -3,6 +3,13 @@
 版本号以 `Cargo.toml` 里的 `version` 为准；发布由推同版本的 `v*` tag 触发（见
 `.github/workflows/release.yml`），因此「有 tag ＝ 已发布」。
 
+## [0.3.38] - 2026-11-30
+
+### 修复
+
+- 修复私有 npm/pnpm 仓库（如阿里云云效）在 HTTPS registry 下返回同主机 HTTP `dist.tarball` 导致的下载超时与安装/升级/回滚失败：仅对与受信任 HTTPS registry 同主机且位于其路径前缀下的 HTTP tarball 改写为同路径 HTTPS 下载，不改写已有 HTTPS 地址或任意第三方 URL；npm 12 下同步放开本次受信任 remote tarball 的安装限制。
+- 全局 npm/pnpm 包在安装、升级与回滚完成后新增目标版本核对，若实际安装版本与目标版本不一致或未查到则明确报错，不再静默报告成功。
+
 ## [0.3.37] - 2026-11-30
 
 ### 修复
