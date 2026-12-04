@@ -3,6 +3,14 @@
 版本号以 `Cargo.toml` 里的 `version` 为准；发布由推同版本的 `v*` tag 触发（见
 `.github/workflows/release.yml`），因此「有 tag ＝ 已发布」。
 
+## [0.3.39] - 2026-12-05
+
+### 新增
+
+- 将 `funclash` 升级为托管服务（`fundeploy service funclash`），支持完整生命周期（`install` / `upgrade` / `rollback` / `start` / `run` / `stop` / `restart` / `status` / `uninstall`）以及 `url`、`logs` 额外动作：
+  - Linux 优先通过 GitHub Release `.deb`/`.rpm` 或已配置的 apt 源安装并自动补齐运行依赖，无 root 或显式指定时回退免 root AppImage（带 SHA-256 校验）；macOS 走 Homebrew cask。
+  - `start` / `run` 默认开启远程面板与局域网访问（默认端口 `47891`，`FUNCLASH_ALLOW_LAN=true`），等待面板端口就绪后自动探测局域网 IPv4 并打印完整的本机与局域网访问链接（含 `#token=...`）。
+
 ## [0.3.38] - 2026-11-30
 
 ### 修复
