@@ -176,6 +176,7 @@ Python 包默认通过 `uv pip install` 安装和升级：已有 CLI 时复用�
 | `funflix` | funflix 前后端（18810 / 8810） |
 | `funread` | funread 前后端（18811 / 8811） |
 | `funmill` | funmill 任务执行 API（8813 / 8812） |
+| `funclash` | FunClash 代理客户端与远程网页面板（47891） |
 | `new-api` | new-api 中转网关（8801） |
 | `code-server` | 浏览器里的 VS Code（8803） |
 | `sub2api` | sub2api 订阅转 API（8802） |
@@ -240,6 +241,18 @@ fundeploy service funmill cli --help            # 原样透传参数给 funmill
 
 `funmill` 启动前会同时检查环境变量与 `~/.farfarfun/funmill/api/api.env`（或 `FUNMILL_CONFIG`）中的 `FUNMILL_API_KEY`；执行 `FUNMILL_UPGRADE_BACKEND=1 fundeploy service funmill upgrade` 可在升级 `funmill-api` 时一并升级编排后端。
 
+`funclash` 支持安装、升级、回退与后台启动无界面远程面板（默认端口 `47891`，默认开启局域网访问），启动后会自动打印完整的本机与局域网访问链接（含 `#token=...`），并额外提供 `url`（随时查看链接）与 `logs`（查看运行日志）子动作：
+
+```bash
+fundeploy service funclash install   # 安装（Linux 优先 .deb/.rpm 或 apt 源，无 root 走 AppImage；macOS 走 Homebrew cask）
+fundeploy service funclash upgrade   # 升级（运行中自动停服并拉起）
+fundeploy service funclash start     # 后台启动面板并开启局域网，打印本机与局域网链接
+fundeploy service funclash url       # 重新打印本机与局域网面板链接
+fundeploy service funclash logs -n 80
+```
+
+可用 `FUNCLASH_PANEL_PORT`（默认 `47891`）、`FUNCLASH_ALLOW_LAN`（默认 `1`）、`FUNCLASH_DATA_DIR`（默认 `~/.farfarfun/funclash/data`）、`FUNCLASH_INSTALL_METHOD`（`apt`/`deb`/`rpm`/`appimage`/`brew`）覆盖默认行为。
+
 `fundeploy service paperclip install` 和 `fundeploy service paperclip install-canary` 在
 新安装时默认从 npm 镜像下载，安装到用户目录；
 无需设置环境变量。`upgrade` 跟随安装时选择的通道和实际成功使用的源；镜像失败时会
@@ -280,9 +293,9 @@ fundeploy source pip add 自己的源 https://...
 
 `brew`（Homebrew 本身）、`cockpit-tools`（AI IDE 账号管理桌面应用）、
 `open-pencil`（CLI + MCP 服务器，额外有 `install-desktop`、`mcp-config`）、
-`funbuild`（构建发布）、`funget`（文件传输）、`funclash`（桌面代理客户端）。
-后三个使用 farfarfun 的 apt 源或 Homebrew tap；先按上文安装说明添加包源，再运行
-`fundeploy tool <名字> install`。`funclash` 在 Homebrew 下仅支持 macOS。
+`funbuild`（构建发布）、`funget`（文件传输）。
+后两个使用 farfarfun 的 apt 源或 Homebrew tap；先按上文安装说明添加包源，再运行
+`fundeploy tool <名字> install`。
 `upgrade`、`uninstall` 只管理 apt/Homebrew 安装的副本；通过 Cargo 等渠道安装的 CLI
 仍由原渠道管理。
 

@@ -16,11 +16,6 @@ pub fn all() -> Vec<Box<dyn Tool>> {
             desktop: false,
         }),
         Box::new(FarfarfunTool {
-            name: "funclash",
-            summary: "代理客户端桌面应用",
-            desktop: true,
-        }),
-        Box::new(FarfarfunTool {
             name: "funget",
             summary: "HTTP 文件传输",
             desktop: false,

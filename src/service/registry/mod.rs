@@ -20,6 +20,7 @@ use super::airflow::Airflow;
 use super::casdoor;
 use super::celery::Celery;
 use super::daemon as daemon_family;
+use super::funclash::Funclash;
 use super::funmill::Funmill;
 use super::paperclip::Paperclip;
 use super::upstream as upstream_family;
@@ -56,6 +57,7 @@ const SERVICES: &[(&str, ServiceCtor)] = &[
         || upstream_family::boxed(upstream::funread_web()),
     ),
     ("funmill", || upstream_family::boxed(Funmill::from_env())),
+    ("funclash", || Box::new(Funclash::from_env())),
     ("new-api", || daemon_family::boxed(daemon::new_api())),
     ("code-server", || {
         daemon_family::declared(daemon::code_server())
