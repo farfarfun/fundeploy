@@ -37,7 +37,7 @@ from pathlib import Path
 Path(os.environ["FAKE_FUNCLASH_ARGS"]).write_text(" ".join(sys.argv[1:]), encoding="utf-8")
 
 args = sys.argv[1:]
-port = 47891
+port = 8818
 data_dir = None
 allow_lan = True
 i = 0

@@ -28,7 +28,7 @@ use crate::common::{archive, port, proc};
 use crate::ui;
 
 const DEFAULT_REPO: &str = "farfarfun/funclash";
-const DEFAULT_PANEL_PORT: u16 = 47891;
+const DEFAULT_PANEL_PORT: u16 = 8818;
 const START_TIMEOUT: Duration = Duration::from_secs(45);
 const STOP_GRACE: Duration = Duration::from_secs(15);
 const APPIMAGE_NAME: &str = "FunClash.AppImage";
@@ -1150,24 +1150,24 @@ mod tests {
     #[test]
     fn 解析_shared_preferences_中的面板配置() {
         let raw = r#"{
-            "flutter.panel_settings": "{\"enabled\":true,\"allowLan\":true,\"port\":47891,\"token\":\"abc123\"}"
+            "flutter.panel_settings": "{\"enabled\":true,\"allowLan\":true,\"port\":8818,\"token\":\"abc123\"}"
         }"#;
         let parsed = parse_panel_settings_from_prefs(raw).expect("应解析成功");
         assert!(parsed.enabled);
         assert!(parsed.allow_lan);
-        assert_eq!(parsed.port, 47891);
+        assert_eq!(parsed.port, 8818);
         assert_eq!(parsed.token, "abc123");
     }
 
     #[test]
     fn 从日志和命令行输出提取面板链接() {
         let log =
-            "Remote panel: http://127.0.0.1:47891/#token=tok_xyz (LAN: true; use the host IP)";
+            "Remote panel: http://127.0.0.1:8818/#token=tok_xyz (LAN: true; use the host IP)";
         let url = extract_panel_url(log).expect("应提取出链接");
-        assert_eq!(url, "http://127.0.0.1:47891/#token=tok_xyz");
+        assert_eq!(url, "http://127.0.0.1:8818/#token=tok_xyz");
 
         let parsed = parse_panel_url(&url, true).expect("应解析出配置");
-        assert_eq!(parsed.port, 47891);
+        assert_eq!(parsed.port, 8818);
         assert_eq!(parsed.token, "tok_xyz");
         assert!(parsed.allow_lan);
     }
@@ -1202,7 +1202,8 @@ en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
     #[test]
     fn 无界面启动参数默认开启面板与局域网() {
         let _g = crate::common::env::test_env::EnvGuard::set(&[
-            ("FUNCLASH_PANEL_PORT", Some("47891")),
+            ("FUNCLASH_PANEL_PORT", None),
+            ("FUNCLASH_PORT", None),
             ("FUNCLASH_ALLOW_LAN", None),
         ]);
         let svc = Funclash::from_env();
@@ -1211,7 +1212,7 @@ en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
         assert!(args.contains(&"--panel".to_string()));
         assert!(args.contains(&"--allow-lan".to_string()));
         assert!(args.contains(&"--panel-port".to_string()));
-        assert!(args.contains(&"47891".to_string()));
+        assert!(args.contains(&"8818".to_string()));
         assert!(args.contains(&"--data-dir".to_string()));
     }
 
