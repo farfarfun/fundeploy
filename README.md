@@ -241,17 +241,18 @@ fundeploy service funmill cli --help            # 原样透传参数给 funmill
 
 `funmill` 启动前会同时检查环境变量与 `~/.farfarfun/funmill/api/api.env`（或 `FUNMILL_CONFIG`）中的 `FUNMILL_API_KEY`；执行 `FUNMILL_UPGRADE_BACKEND=1 fundeploy service funmill upgrade` 可在升级 `funmill-api` 时一并升级编排后端。
 
-`funclash` 支持安装、升级、回退与后台启动无界面远程面板（默认端口 `8818`，默认开启局域网访问），启动后会自动打印完整的本机与局域网访问链接（含 `#token=...`），并额外提供 `url`（随时查看链接）与 `logs`（查看运行日志）子动作：
+`funclash` 支持安装、升级、回退与启动远程面板。启动后会打印完整的本机链接（含 `#token=...`），开启局域网访问时也会打印局域网链接。
 
 ```bash
 fundeploy service funclash install   # 安装（Linux 优先 .deb/.rpm 或 apt 源，无 root 走 AppImage；macOS 走 Homebrew cask）
 fundeploy service funclash upgrade   # 升级（运行中自动停服并拉起）
-fundeploy service funclash start     # 后台启动面板并开启局域网，打印本机与局域网链接
+fundeploy service funclash start     # 启动面板并打印访问链接
+fundeploy service funclash open      # 用默认浏览器打开已启动的面板
 fundeploy service funclash url       # 重新打印本机与局域网面板链接
 fundeploy service funclash logs -n 80
 ```
 
-可用 `FUNCLASH_PANEL_PORT`（默认 `8818`）、`FUNCLASH_ALLOW_LAN`（默认 `1`）、`FUNCLASH_DATA_DIR`（默认 `~/.farfarfun/funclash/data`）、`FUNCLASH_INSTALL_METHOD`（`apt`/`deb`/`rpm`/`appimage`/`brew`）覆盖默认行为。
+Linux 以无界面模式启动，可用 `FUNCLASH_PANEL_PORT`（默认 `8818`）、`FUNCLASH_ALLOW_LAN`（默认 `1`）和 `FUNCLASH_DATA_DIR`（默认 `~/.farfarfun/funclash/data`）覆盖默认行为。macOS 启动桌面应用，端口和局域网访问沿用「设置 → 常规 → 远程面板」中的配置，运行日志在应用的「日志」页面查看。两端均可通过 `FUNCLASH_INSTALL_METHOD` 指定安装方式（`apt`/`deb`/`rpm`/`appimage`/`brew`）。
 
 `fundeploy service paperclip install` 和 `fundeploy service paperclip install-canary` 在
 新安装时默认从 npm 镜像下载，安装到用户目录；

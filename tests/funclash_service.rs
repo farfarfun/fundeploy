@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::fs;
 use std::net::TcpListener;
@@ -8,11 +8,21 @@ use std::process::Command;
 
 use tempfile::tempdir;
 
+const FAKE_BROWSER: &str =
+    "#!/bin/sh\n[ \"$#\" -eq 1 ] || exit 1\nprintf '%s' \"$1\" > \"$FUNCLASH_TEST_OPENED_URL\"\n";
+
 fn write_executable(path: &Path, body: &str) {
     fs::write(path, body).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+fn test_path(dir: &Path) -> std::ffi::OsString {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&path)))
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -22,12 +32,16 @@ fn free_port() -> u16 {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn funclash_start_enables_lan_prints_links_and_stops_cleanly() {
     let dir = tempdir().unwrap();
     let home = dir.path().join("funclash-home");
     let data = home.join("data");
     let fake_bin = dir.path().join("FunClash");
     let args_log = dir.path().join("args.log");
+    let opened_url = dir.path().join("opened-url");
+    write_executable(&dir.path().join("xdg-open"), FAKE_BROWSER);
+    let path = test_path(dir.path());
     let port = free_port();
 
     let script = r##"#!/usr/bin/env python3
@@ -93,6 +107,7 @@ sock.close()
     let run = |extra: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_fundeploy"))
             .args(extra)
+            .env("PATH", &path)
             .env("NO_COLOR", "1")
             .env("NONINTERACTIVE", "1")
             .env("FUNCLASH_HOME", &home)
@@ -100,6 +115,7 @@ sock.close()
             .env("FUNCLASH_BIN", &fake_bin)
             .env("FUNCLASH_PANEL_PORT", port.to_string())
             .env("FAKE_FUNCLASH_ARGS", &args_log)
+            .env("FUNCLASH_TEST_OPENED_URL", &opened_url)
             .output()
             .unwrap()
     };
@@ -149,6 +165,14 @@ sock.close()
         "url stdout:\n{url_stdout}"
     );
 
+    let open_out = run(&["service", "funclash", "open"]);
+    assert!(
+        open_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&open_out.stderr)
+    );
+    assert_eq!(fs::read_to_string(&opened_url).unwrap(), expected_local);
+
     let status_out = run(&["service", "funclash", "status"]);
     let status_stdout = String::from_utf8_lossy(&status_out.stdout);
     assert!(
@@ -164,6 +188,7 @@ sock.close()
         "status stdout:\n{status_stdout}"
     );
 
+    fs::remove_file(home.join("run/panel.pid")).unwrap();
     let stop_out = run(&["service", "funclash", "stop"]);
     let stop_stdout = String::from_utf8_lossy(&stop_out.stdout);
     let stop_stderr = String::from_utf8_lossy(&stop_out.stderr);
@@ -171,8 +196,81 @@ sock.close()
         stop_out.status.success(),
         "stop failed:\nstdout:\n{stop_stdout}\nstderr:\n{stop_stderr}"
     );
+    assert!(stop_stdout.contains("FunClash 面板已停止"));
     assert!(
         TcpListener::bind(("127.0.0.1", port)).is_ok(),
         "stop 后端口 {port} 应当已释放"
     );
+    fs::remove_file(&opened_url).unwrap();
+    let stopped_open = run(&["service", "funclash", "open"]);
+    assert!(!stopped_open.status.success());
+    assert!(String::from_utf8_lossy(&stopped_open.stderr).contains("funclash start"));
+    assert!(!opened_url.exists());
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn funclash_uses_macos_panel_preferences_and_points_to_desktop_logs() {
+    let dir = tempdir().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let prefs = dir.path().join("panel-settings.json");
+    fs::write(
+        &prefs,
+        serde_json::json!({
+            "enabled": true,
+            "allowLan": false,
+            "port": port,
+            "token": "test_macos_token",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    write_executable(
+        &dir.path().join("defaults"),
+        "#!/bin/sh\n[ \"$*\" = 'read com.farfarfun.funclash flutter.panel_settings' ] || exit 1\nexec /bin/cat \"$FUNCLASH_TEST_PREFS\"\n",
+    );
+    let opened_url = dir.path().join("opened-url");
+    write_executable(&dir.path().join("open"), FAKE_BROWSER);
+    let path = test_path(dir.path());
+    let run = |action| {
+        let out = Command::new(env!("CARGO_BIN_EXE_fundeploy"))
+            .args(["service", "funclash", action])
+            .env("PATH", &path)
+            .env("FUNCLASH_HOME", dir.path())
+            .env(
+                "FUNCLASH_PANEL_PORT",
+                if port == 8818 { "47891" } else { "8818" },
+            )
+            .env("FUNCLASH_TEST_PREFS", &prefs)
+            .env("FUNCLASH_TEST_OPENED_URL", &opened_url)
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap()
+    };
+
+    let expected_local = format!("http://127.0.0.1:{port}/#token=test_macos_token");
+    let url = run("url");
+    assert!(url.contains(&expected_local));
+    assert!(!url.contains("面板当前未运行"));
+    assert!(!url.contains("局域网访问:"));
+
+    let open = run("open");
+    assert!(!open.contains("test_macos_token"));
+    assert_eq!(fs::read_to_string(&opened_url).unwrap(), expected_local);
+
+    let logs = run("logs");
+    assert!(logs.contains("桌面应用的「日志」页面"));
+    assert!(!logs.contains("panel.log"));
+
+    fs::remove_file(&prefs).unwrap();
+    let missing = run("url");
+    assert!(missing.contains("远程面板」中复制链接"));
+    assert!(!missing.contains("panel.log"));
 }

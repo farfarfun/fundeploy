@@ -3,13 +3,16 @@
 //! 生命周期：
 //! - `install` / `upgrade` / `rollback`：Linux 优先走 GitHub Release `.deb`/`.rpm`（或已配置的 apt 源）
 //!   以自动补齐 Xvfb/GTK 运行依赖，无 root 或显式指定时走免 root AppImage；macOS 走 Homebrew cask。
-//! - `start` / `run`：默认开启远程面板与局域网访问（`--headless --accept-disclaimer --panel --allow-lan`），
+//! - `start` / `run`：Linux 默认开启远程面板与局域网访问，macOS 使用桌面应用设置。
 //!   端口就绪后输出完整的本机和局域网面板访问链接（含 `#token=...`）。
-//! - `stop` / `restart` / `status` / `uninstall`：PID 文件 + 端口校验收尾，并支持 `url` / `logs` 额外动作。
+//! - `stop` / `restart` / `status` / `uninstall`：PID 文件 + 端口校验收尾，并支持 `url` / `open` / `logs` 额外动作。
 
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Duration;
+#[cfg(target_os = "macos")]
+use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
@@ -38,6 +41,10 @@ pub const EXTRAS: &[Extra] = &[
     Extra {
         name: "url",
         about: "打印远程面板的本机与局域网访问链接",
+    },
+    Extra {
+        name: "open",
+        about: "用默认浏览器打开远程面板",
     },
     Extra {
         name: "logs",
@@ -140,10 +147,6 @@ impl Funclash {
         self.home.join("log/panel.log")
     }
 
-    fn prefs_file(&self) -> PathBuf {
-        self.data_dir.join("shared_preferences.json")
-    }
-
     fn appimage_version(&self) -> Option<String> {
         if !self.appimage_path().is_file() {
             return None;
@@ -240,7 +243,7 @@ impl Funclash {
     }
 
     fn is_running(&self) -> bool {
-        if port::is_listening("127.0.0.1", self.port) {
+        if port::is_listening("127.0.0.1", self.panel_port()) {
             return true;
         }
         proc::read_pid_file(&self.pid_file()).is_some_and(proc::is_alive)
@@ -504,10 +507,37 @@ impl Funclash {
     }
 
     fn read_panel_settings(&self) -> Option<PanelSettings> {
-        let raw = std::fs::read_to_string(self.prefs_file()).ok()?;
-        parse_panel_settings_from_prefs(&raw)
+        #[cfg(target_os = "macos")]
+        {
+            let out = cmd::try_run([
+                "defaults",
+                "read",
+                "com.farfarfun.funclash",
+                "flutter.panel_settings",
+            ])
+            .ok()?;
+            if !out.success() {
+                return None;
+            }
+            serde_json::from_str(&out.stdout).ok()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let raw =
+                std::fs::read_to_string(self.data_dir.join("shared_preferences.json")).ok()?;
+            parse_panel_settings_from_prefs(&raw)
+        }
     }
 
+    fn panel_port(&self) -> u16 {
+        #[cfg(target_os = "macos")]
+        if let Some(settings) = self.read_panel_settings() {
+            return settings.port;
+        }
+        self.port
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn query_panel_link_from_cli(&self, binary: &Path) -> Option<String> {
         if !cfg!(target_os = "linux") {
             return None;
@@ -523,6 +553,7 @@ impl Funclash {
         extract_panel_url(&out.stdout).or_else(|| extract_panel_url(&out.stderr))
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn query_panel_link_from_log(&self) -> Option<String> {
         let tail = crate::common::fs::tail_lines(&self.log_file(), 80)?;
         extract_panel_url(&tail)
@@ -534,15 +565,25 @@ impl Funclash {
                 return Some(settings);
             }
         }
-        let url = self.query_panel_link_from_log().or_else(|| {
-            self.resolve_binary()
-                .and_then(|b| self.query_panel_link_from_cli(&b))
-        })?;
-        parse_panel_url(&url, self.allow_lan)
+        #[cfg(target_os = "macos")]
+        {
+            None
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let url = self.query_panel_link_from_log().or_else(|| {
+                self.resolve_binary()
+                    .and_then(|b| self.query_panel_link_from_cli(&b))
+            })?;
+            parse_panel_url(&url, self.allow_lan)
+        }
     }
 
     fn print_panel_links(&self, running: bool) {
         let Some(info) = self.resolve_panel_info() else {
+            #[cfg(target_os = "macos")]
+            ui::warn("未能读取到面板访问令牌。请在 FunClash「设置 → 常规 → 远程面板」中复制链接。");
+            #[cfg(not(target_os = "macos"))]
             ui::warn(format!(
                 "未能读取到面板访问令牌；可查看日志 {} 或稍后执行 fundeploy service funclash url",
                 self.log_file().display()
@@ -592,6 +633,30 @@ impl Funclash {
         Ok(())
     }
 
+    fn extra_open(&self) -> Result<()> {
+        let info = self
+            .resolve_panel_info()
+            .context("未能读取到面板访问令牌。请先执行 fundeploy service funclash start")?;
+        if !info.enabled || !port::is_listening("127.0.0.1", info.port) {
+            bail!("面板未在运行。请先执行 fundeploy service funclash start");
+        }
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let status = Command::new(opener)
+            .arg(format_panel_url("127.0.0.1", info.port, &info.token))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .with_context(|| format!("无法运行 {opener}"))?;
+        if !status.success() {
+            bail!("{opener} 无法打开浏览器（{status}）。可运行 fundeploy service funclash url 查看链接");
+        }
+        Ok(())
+    }
+
     fn extra_logs(&self, args: &[String]) -> Result<()> {
         let mut lines: usize = 60;
         let mut iter = args.iter();
@@ -607,8 +672,12 @@ impl Funclash {
                 bail!("logs 不认识的参数: {arg}（支持 -n <行数>）");
             }
         }
-        ui::heading(format!("FunClash 日志（{}）", self.log_file().display()));
-        ui::info(format_tail(&self.log_file(), lines));
+        if cfg!(target_os = "macos") {
+            ui::info("请在 FunClash 桌面应用的「日志」页面查看运行日志。");
+        } else {
+            ui::heading(format!("FunClash 日志（{}）", self.log_file().display()));
+            ui::info(format_tail(&self.log_file(), lines));
+        }
         Ok(())
     }
 
@@ -637,7 +706,7 @@ impl Service for Funclash {
     }
 
     fn ports(&self) -> Vec<u16> {
-        vec![self.port]
+        vec![self.panel_port()]
     }
 
     fn extras(&self) -> &'static [Extra] {
@@ -647,6 +716,8 @@ impl Service for Funclash {
     fn extra(&self, name: &str, args: &[String]) -> Result<()> {
         match name {
             "url" => self.extra_url(),
+            "open" if args.is_empty() => self.extra_open(),
+            "open" => bail!("用法为 fundeploy service funclash open"),
             "logs" => self.extra_logs(args),
             _ => bail!("funclash 不支持额外动作 {name}"),
         }
@@ -738,75 +809,58 @@ impl Service for Funclash {
 
     fn start(&self) -> Result<()> {
         let binary = self.require_binary()?;
+        let panel_port = self.panel_port();
 
-        if port::is_listening("127.0.0.1", self.port) {
-            let owned = port::listener_pid(self.port).is_some_and(|pid| self.owns_pid(pid));
+        if port::is_listening("127.0.0.1", panel_port) {
+            let owned = port::listener_pid(panel_port).is_some_and(|pid| self.owns_pid(pid));
             if !owned {
                 bail!(
-                    "端口 {} 已有其他进程监听，无法启动 FunClash 面板（可用 fundeploy port-kill {} --list 查看）",
-                    self.port,
-                    self.port
+                    "端口 {panel_port} 已有其他进程监听，无法启动 FunClash 面板（可用 fundeploy port-kill {panel_port} --list 查看）"
                 );
             }
-            ui::ok(format!("FunClash 面板已在运行（端口 {}）。", self.port));
+            ui::ok(format!("FunClash 面板已在运行（端口 {panel_port}）。"));
             self.print_panel_links(true);
             return Ok(());
-        }
-
-        std::fs::create_dir_all(&self.data_dir)
-            .with_context(|| format!("建数据目录失败: {}", self.data_dir.display()))?;
-        if let Some(parent) = self.pid_file().parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        if let Some(parent) = self.log_file().parent() {
-            std::fs::create_dir_all(parent)?;
         }
 
         #[cfg(target_os = "macos")]
         {
             let _ = &binary;
-            ui::step(format!(
-                "启动 FunClash 桌面应用（面板端口 {}，局域网: {}）",
-                self.port,
-                if self.allow_lan { "开启" } else { "关闭" }
-            ));
+            ui::step("启动 FunClash 桌面应用");
+            let data_dir = self.data_dir.to_string_lossy();
             let argv = [
-                "open".to_string(),
-                "-a".to_string(),
-                "FunClash".to_string(),
-                "--args".to_string(),
-                "--accept-disclaimer".to_string(),
-                "--panel".to_string(),
-                if self.allow_lan {
-                    "--allow-lan".to_string()
-                } else {
-                    "--no-allow-lan".to_string()
-                },
-                "--panel-port".to_string(),
-                self.port.to_string(),
-                "--data-dir".to_string(),
-                self.data_dir.display().to_string(),
+                "open",
+                "-a",
+                "FunClash",
+                "--args",
+                // 保留用于核实 fundeploy 启动进程的命令行标记。
+                "--data-dir",
+                &data_dir,
             ];
             cmd::run(argv).with_context(|| "启动 FunClash.app 失败")?;
-            let sp = ui::Spinner::new(format!("等待面板监听 127.0.0.1:{}", self.port));
-            let ok = port::wait_for_listener_ticking("127.0.0.1", self.port, START_TIMEOUT, || {
-                sp.tick()
-            });
-            if ok {
-                sp.done(format!("FunClash 面板已就绪，监听端口 {}", self.port));
-            } else {
-                sp.give_up();
-                bail!(
-                    "等待 FunClash 面板端口 {} 超时，请在应用内「设置 → 常规 → 远程面板」确认已开启",
-                    self.port
-                );
+            let sp = ui::Spinner::new("等待 FunClash 面板监听");
+            let deadline = Instant::now() + START_TIMEOUT;
+            loop {
+                let port = self.panel_port();
+                if port::is_listening("127.0.0.1", port) {
+                    sp.done(format!("FunClash 面板已就绪，监听端口 {port}"));
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    sp.give_up();
+                    bail!("等待 FunClash 面板超时，请在应用内「设置 → 常规 → 远程面板」确认已开启");
+                }
+                sp.tick();
+                std::thread::sleep(Duration::from_millis(300));
             }
             self.print_panel_links(true);
-            return Ok(());
+            Ok(())
         }
 
         #[cfg(not(target_os = "macos"))]
         {
+            std::fs::create_dir_all(&self.data_dir)
+                .with_context(|| format!("建数据目录失败: {}", self.data_dir.display()))?;
             let argv = self.headless_args(&binary);
             ui::step(format!(
                 "后台启动 FunClash 无界面面板（端口 {}，局域网: {}）",
@@ -850,11 +904,15 @@ impl Service for Funclash {
         let binary = self.require_binary()?;
         std::fs::create_dir_all(&self.data_dir)
             .with_context(|| format!("建数据目录失败: {}", self.data_dir.display()))?;
-        ui::step(format!(
-            "前台运行 FunClash 面板（端口 {}，局域网: {}，Ctrl+C 退出）",
-            self.port,
-            if self.allow_lan { "开启" } else { "关闭" }
-        ));
+        if cfg!(target_os = "macos") {
+            ui::step("前台运行 FunClash 桌面应用（Ctrl+C 退出）");
+        } else {
+            ui::step(format!(
+                "前台运行 FunClash 面板（端口 {}，局域网: {}，Ctrl+C 退出）",
+                self.port,
+                if self.allow_lan { "开启" } else { "关闭" }
+            ));
+        }
         ui::hint("另一个终端可执行 `fundeploy service funclash url` 查看完整本机与局域网链接");
         let argv = self.headless_args(&binary);
         let code = cmd::spawn_status_in(&argv, &self.headless_env(), Some(&self.home))?;
@@ -865,20 +923,19 @@ impl Service for Funclash {
     }
 
     fn stop(&self) -> Result<()> {
-        let mut stopped = false;
+        let was_running = self.is_running();
         if let Some(pid) = proc::read_pid_file(&self.pid_file()) {
             if proc::is_alive(pid) {
                 ui::step(format!("停止 FunClash 面板（PID {pid}）"));
                 proc::stop_pid(pid, STOP_GRACE, true)?;
-                stopped = true;
             }
             let _ = std::fs::remove_file(self.pid_file());
         }
 
-        force_free_port("FunClash 面板", "127.0.0.1", self.port, |pid| {
+        force_free_port("FunClash 面板", "127.0.0.1", self.panel_port(), |pid| {
             self.owns_pid(pid)
         })?;
-        if stopped {
+        if was_running {
             ui::ok("FunClash 面板已停止。");
         } else {
             ui::info("FunClash 面板未在运行。");
@@ -895,7 +952,8 @@ impl Service for Funclash {
     fn status(&self) -> Result<()> {
         let binary = self.resolve_binary();
         let version = self.installed_version();
-        let listening = port::is_listening("127.0.0.1", self.port);
+        let panel_port = self.panel_port();
+        let listening = port::is_listening("127.0.0.1", panel_port);
         let pid = proc::read_pid_file(&self.pid_file()).filter(|&p| proc::is_alive(p));
         let running = listening || pid.is_some();
 
@@ -913,7 +971,7 @@ impl Service for Funclash {
             card = card.row("程序", path.display().to_string());
         }
         card = card.row_state(
-            format!("面板端口 {}", self.port),
+            format!("面板端口 {panel_port}"),
             if listening {
                 ui::State::Up
             } else {
@@ -931,13 +989,17 @@ impl Service for Funclash {
         card = card.row(
             "局域网访问",
             if lan_label {
-                format!("已开启 (0.0.0.0:{})", self.port)
+                format!("已开启 (0.0.0.0:{panel_port})")
             } else {
-                format!("仅本机 (127.0.0.1:{})", self.port)
+                format!("仅本机 (127.0.0.1:{panel_port})")
             },
         );
-        card = card.row("数据目录", self.data_dir.display().to_string());
-        card = card.row("日志", self.log_file().display().to_string());
+        if cfg!(target_os = "macos") {
+            card = card.row("日志", "FunClash 桌面应用");
+        } else {
+            card = card.row("数据目录", self.data_dir.display().to_string());
+            card = card.row("日志", self.log_file().display().to_string());
+        }
         card.print();
 
         if running || self.resolve_panel_info().is_some() {
@@ -1011,6 +1073,7 @@ fn parse_dpkg_status(stdout: &str) -> Option<String> {
     (status == "install ok installed" && !version.is_empty()).then(|| version.to_string())
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn parse_panel_settings_from_prefs(raw: &str) -> Option<PanelSettings> {
     let root: serde_json::Value = serde_json::from_str(raw).ok()?;
     let map = root.as_object()?;
@@ -1024,6 +1087,7 @@ fn parse_panel_settings_from_prefs(raw: &str) -> Option<PanelSettings> {
     }
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn extract_panel_url(text: &str) -> Option<String> {
     text.split_whitespace()
         .rev()
@@ -1032,6 +1096,7 @@ fn extract_panel_url(text: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn parse_panel_url(url: &str, default_allow_lan: bool) -> Option<PanelSettings> {
     let parsed = url::Url::parse(url).ok()?;
     let port = parsed.port_or_known_default().unwrap_or(DEFAULT_PANEL_PORT);
@@ -1161,8 +1226,7 @@ mod tests {
 
     #[test]
     fn 从日志和命令行输出提取面板链接() {
-        let log =
-            "Remote panel: http://127.0.0.1:8818/#token=tok_xyz (LAN: true; use the host IP)";
+        let log = "Remote panel: http://127.0.0.1:8818/#token=tok_xyz (LAN: true; use the host IP)";
         let url = extract_panel_url(log).expect("应提取出链接");
         assert_eq!(url, "http://127.0.0.1:8818/#token=tok_xyz");
 
