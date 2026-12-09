@@ -3,6 +3,16 @@
 版本号以 `Cargo.toml` 里的 `version` 为准；发布由推同版本的 `v*` tag 触发（见
 `.github/workflows/release.yml`），因此「有 tag ＝ 已发布」。
 
+## [0.3.41] - 2026-12-09
+
+### 新增
+
+- `fundeploy service funclash open` 可在默认浏览器中打开已启动的远程面板。
+
+### 修复
+
+- macOS 从 FunClash 的系统偏好读取远程面板端口、局域网开关和令牌，运行日志提示指向桌面应用。通过端口停止面板后正确显示停止状态。
+
 ## [0.3.40] - 2026-12-05
 
 ### 变更
