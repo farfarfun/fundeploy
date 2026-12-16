@@ -504,22 +504,28 @@ pub(super) fn pick_and_run(svc: &dyn Service) -> Result<()> {
     }
 
     let actions = Action::menu();
-    let labels = action_labels(actions.iter().map(Action::label).collect(), svc.extras());
+    let extras = svc.extras();
+    let labels = action_labels(actions.iter().map(Action::label).collect(), extras);
 
     submenu(
         || choose_index(&format!("服务 › {}", svc.name()), &labels),
-        |idx| match actions.get(idx) {
-            // 带必填参数的动作，菜单里只占了个位，这会儿才问。
-            Some(a) if a.needs_input() => {
-                let version = ui::input("回退到哪个版本（例如 1.1.109）", "")?;
-                if version.is_empty() {
-                    bail!("没给版本号。");
+        |idx| {
+            // 配置动作可能刚改过监听地址和端口。
+            let refreshed = service::registry::find(svc.name());
+            let svc = refreshed.as_deref().unwrap_or(svc);
+            match actions.get(idx) {
+                // 带必填参数的动作，菜单里只占了个位，这会儿才问。
+                Some(a) if a.needs_input() => {
+                    let version = ui::input("回退到哪个版本（例如 1.1.109）", "")?;
+                    if version.is_empty() {
+                        bail!("没给版本号。");
+                    }
+                    Action::Rollback { version }.apply(svc)
                 }
-                Action::Rollback { version }.apply(svc)
+                Some(a) => a.apply(svc),
+                // 越过标准动作的下标落在 extras 上，顺序跟上面拼 labels 时一致。
+                None => svc.extra(extras[idx - actions.len()].name, &[]),
             }
-            Some(a) => a.apply(svc),
-            // 越过标准动作的下标落在 extras 上，顺序跟上面拼 labels 时一致。
-            None => svc.extra(svc.extras()[idx - actions.len()].name, &[]),
         },
     )
 }

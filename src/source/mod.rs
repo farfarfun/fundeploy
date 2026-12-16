@@ -33,6 +33,29 @@ use anyhow::{bail, Result};
 use crate::common::env;
 use crate::ui;
 
+/// 用户信息、签名参数或片段可能包含凭据，整条地址都不回显。
+fn sensitive_url(url: &str) -> bool {
+    url.contains(['@', '?', '#'])
+}
+
+pub(crate) fn display_url(url: &str) -> &str {
+    if sensitive_url(url) {
+        "（已隐藏含凭据的地址）"
+    } else {
+        url
+    }
+}
+
+fn validate_url(url: &str) -> Result<()> {
+    if !(url.starts_with("http://") || url.starts_with("https://"))
+        || url.chars().any(char::is_control)
+        || url::Url::parse(url).is_err()
+    {
+        bail!("请提供有效的 HTTP(S) 镜像地址");
+    }
+    Ok(())
+}
+
 /// 一个候选镜像。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mirror {
@@ -137,6 +160,7 @@ pub trait Source {
             return Ok(m);
         }
         if key.starts_with("http://") || key.starts_with("https://") {
+            validate_url(key)?;
             return Ok(Mirror::new("自定义", "命令行直接给的地址", key));
         }
         let names: Vec<String> = self.mirrors().into_iter().map(|m| m.name).collect();
@@ -165,7 +189,7 @@ pub trait Source {
                 "{mark} {} {} {}{tag}",
                 ui::pad(&m.name, 12),
                 ui::pad(&m.label, 16),
-                m.url
+                display_url(&m.url)
             );
         }
         Ok(())
@@ -206,7 +230,7 @@ pub trait Source {
                 "{mark} {} {} {}",
                 ui::pad(&t.mirror.name, 12),
                 ui::pad(&t.outcome.describe(), 10),
-                t.mirror.url
+                display_url(&t.mirror.url)
             );
         }
         Ok(())
@@ -236,13 +260,17 @@ pub trait Source {
             }
         };
 
+        if m.url.chars().any(char::is_control) {
+            bail!("源地址中不能包含控制字符");
+        }
+        let shown = display_url(&m.url);
         if m.url.starts_with("http://") {
             // 明文 HTTP 下载的包，中间任何一跳都能换掉内容。pip 还得额外配
             // trusted-host 才肯用，等于把它自己的那道拦截也关了。
-            ui::warn(format!("{} 是明文 HTTP，传输中可被篡改。", m.url));
+            ui::warn(format!("{shown} 是明文 HTTP，传输中可被篡改。"));
         }
 
-        ui::step(format!("{} -> {} ({})", self.name(), m.name, m.url));
+        ui::step(format!("{} -> {} ({shown})", self.name(), m.name));
         self.apply(&m)?;
         ui::ok(format!("已写入 {}", self.config_path().display()));
         self.after_apply(&m);
@@ -255,9 +283,10 @@ pub trait Source {
         match self.current() {
             Some(url) => {
                 let known = self.mirrors().into_iter().find(|m| m.url == url);
+                let url = display_url(&url);
                 let who = known
                     .map(|m| format!("{url}  （{} {}）", m.name, m.label))
-                    .unwrap_or(url);
+                    .unwrap_or_else(|| url.to_owned());
                 ui::kv("当前源", Some(&who));
             }
             None => {

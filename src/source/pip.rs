@@ -13,9 +13,9 @@ use anyhow::{Context, Result};
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, Value};
 
 use super::{Mirror, Source};
-use crate::common::env;
 use crate::common::ini::Ini;
 use crate::common::platform::{Os, Platform};
+use crate::common::{env, fs};
 use crate::ui;
 
 const SECTION: &str = "global";
@@ -25,10 +25,8 @@ pub struct Pip;
 
 /// 从索引地址里取出主机名，给 `trusted-host` / `allow-insecure-host` 用。
 fn host_of(url: &str) -> Option<&str> {
-    let rest = url.split_once("://")?.1;
-    let rest = rest.rsplit_once('@').map(|(_, h)| h).unwrap_or(rest);
-    let host = rest.split('/').next()?;
-    // trusted-host 要的是主机名，带端口也认，但不能带路径。
+    let authority = url.split_once("://")?.1.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?;
     (!host.is_empty()).then_some(host)
 }
 
@@ -83,11 +81,26 @@ fn sync_uv_config(path: &Path, mirror: Option<&Mirror>) -> Result<()> {
     };
     let mut doc: DocumentMut = match raw.parse() {
         Ok(d) => d,
-        Err(e) => {
-            ui::warn(format!("{} 解析失败，跳过同步 uv 源: {e}", path.display()));
+        Err(_) => {
+            ui::warn(format!("{} 解析失败，跳过同步 uv 源。", path.display()));
             return Ok(());
         }
     };
+
+    // TOML 允许用内联表数组表示同一组索引，不能将已有数组当作空配置。
+    if let Some(index) = doc.get_mut("index").filter(|v| !v.is_array_of_tables()) {
+        if index.as_array().is_some_and(Array::is_empty) {
+            *index = Item::ArrayOfTables(ArrayOfTables::new());
+        } else if let Ok(tables) = std::mem::take(index).into_array_of_tables() {
+            *index = Item::ArrayOfTables(tables);
+        } else {
+            ui::warn(format!(
+                "{} 的 index 格式无法识别，跳过同步 uv 源。",
+                path.display()
+            ));
+            return Ok(());
+        }
+    }
 
     let want = mirror.filter(|m| !m.official);
     if want.is_some() {
@@ -124,12 +137,8 @@ fn sync_uv_config(path: &Path, mirror: Option<&Mirror>) -> Result<()> {
                     add_insecure_host(&mut doc, host);
                 }
             }
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("建目录失败: {}", parent.display()))?;
-            }
-            std::fs::write(path, doc.to_string())
-                .with_context(|| format!("写不了 {}", path.display()))?;
+            fs::write_atomic_mode(path, &doc.to_string(), Some(0o600))?;
+            ui::hint(format!("已同步写入 {}", path.display()));
         }
         None => {
             let removed = remove_managed_index(&mut doc);
@@ -137,14 +146,13 @@ fn sync_uv_config(path: &Path, mirror: Option<&Mirror>) -> Result<()> {
                 return Ok(());
             }
             let rendered = doc.to_string();
-            if rendered.trim().is_empty() {
+            if rendered.trim().is_empty() && !path.is_symlink() {
                 if path.exists() {
                     std::fs::remove_file(path)
                         .with_context(|| format!("删不掉 {}", path.display()))?;
                 }
             } else {
-                std::fs::write(path, rendered)
-                    .with_context(|| format!("写不了 {}", path.display()))?;
+                fs::write_atomic_mode(path, &rendered, Some(0o600))?;
             }
         }
     }
@@ -239,6 +247,30 @@ fn remove_insecure_host(doc: &mut DocumentMut, host: &str) {
     }
 }
 
+fn update_trusted_host(ini: &mut Ini, next: Option<&str>) -> Result<()> {
+    let key = "trusted-host";
+    let section = Some(SECTION);
+    let old = ini.get(section, "index-url");
+    let old_host = old
+        .as_deref()
+        .filter(|u| u.starts_with("http://"))
+        .and_then(host_of);
+    let current = ini.get(section, key);
+    if old_host.is_some() && old_host == current.as_deref() {
+        ini.unset(section, key);
+    }
+    if let Some(host) = next.filter(|u| u.starts_with("http://")).and_then(host_of) {
+        if let Some(user) = ini.get(section, key) {
+            if !user.split_whitespace().any(|h| h == host) {
+                anyhow::bail!("已有手写的 trusted-host，请先将 {host} 加入信任列表。");
+            }
+        } else {
+            ini.set(section, key, host);
+        }
+    }
+    Ok(())
+}
+
 impl Source for Pip {
     fn name(&self) -> &str {
         "pip"
@@ -315,14 +347,8 @@ impl Source for Pip {
     fn apply(&self, m: &Mirror) -> Result<()> {
         let path = self.file();
         let mut ini = Ini::load(&path)?;
+        update_trusted_host(&mut ini, Some(&m.url))?;
         ini.set(Some(SECTION), "index-url", &m.url);
-
-        // 明文 HTTP 的源 pip 默认拒绝使用，必须同时把主机列进 trusted-host。
-        // 这是在关掉 pip 自己的一道拦截，所以只对当前这个源开，不留着。
-        match (m.url.starts_with("http://"), host_of(&m.url)) {
-            (true, Some(h)) => ini.set(Some(SECTION), "trusted-host", h),
-            _ => ini.unset(Some(SECTION), "trusted-host"),
-        }
         ini.save(&path)?;
         sync_uv_config(&self.uv_file(), Some(m))
     }
@@ -330,10 +356,9 @@ impl Source for Pip {
     fn reset(&self) -> Result<()> {
         let path = self.file();
         let mut ini = Ini::load(&path)?;
+        update_trusted_host(&mut ini, None)?;
         ini.unset(Some(SECTION), "index-url");
-        ini.unset(Some(SECTION), "extra-index-url");
-        ini.unset(Some(SECTION), "trusted-host");
-        if ini.is_trivial() && path.exists() {
+        if ini.is_trivial() && path.exists() && !path.is_symlink() {
             // 只剩一个空的 [global]，留着没有意义，还会让人以为这儿配了东西。
             std::fs::remove_file(&path)?;
             ui::ok(format!("已删除 {}", path.display()));
@@ -346,10 +371,6 @@ impl Source for Pip {
     }
 
     fn after_apply(&self, _m: &Mirror) {
-        ui::hint(format!(
-            "已同步写入 {}，uv / pip / poetry / pdm 都会使用新源。",
-            self.uv_file().display()
-        ));
         // brew 装 Python 类配方时读的是另一个变量，见 [`super::brew`]。
         super::brew::sync_pip_index();
     }
@@ -450,6 +471,35 @@ mod tests {
         p.apply(&p.lookup("aliyun").unwrap()).unwrap();
         let after = std::fs::read_to_string(p.uv_file()).unwrap();
         assert_eq!(after, orig);
+    }
+
+    #[test]
+    fn 内联私有源保留且手写默认源不动() {
+        let (_d, _g) = 临时配置();
+        let p = Pip;
+        let raw = "index = [{name='corp',url='https://corp.example/',default=true}]\n";
+        std::fs::write(p.uv_file(), raw).unwrap();
+        p.apply(&p.lookup("tuna").unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(p.uv_file()).unwrap(), raw);
+        std::fs::write(p.uv_file(), raw.replace("true", "false")).unwrap();
+        p.apply(&p.lookup("tuna").unwrap()).unwrap();
+        let updated = std::fs::read_to_string(p.uv_file()).unwrap();
+        assert!(updated.contains("corp.example") && updated.contains(UV_INDEX_NAME));
+        p.reset().unwrap();
+        assert!(std::fs::read_to_string(p.uv_file())
+            .unwrap()
+            .contains("corp.example"));
+    }
+
+    #[test]
+    fn 重置保留额外源和手写信任列表() {
+        let (_d, _g) = 临时配置();
+        let p = Pip;
+        let original = "[global]\ntrusted-host = corp\nextra-index-url = https://corp/simple/\n";
+        std::fs::write(p.config_path(), original).unwrap();
+        p.apply(&p.lookup("tuna").unwrap()).unwrap();
+        p.reset().unwrap();
+        assert_eq!(std::fs::read_to_string(p.config_path()).unwrap(), original);
     }
 
     #[test]

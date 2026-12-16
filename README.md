@@ -17,7 +17,7 @@ curl -fsSL https://raw.githubusercontent.com/farfarfun/fundeploy/HEAD/install.sh
 curl -fsSL https://raw.githubusercontent.com/farfarfun/fundeploy/HEAD/install.sh | sh
 ```
 
-默认装到 `~/.local/bin/fundeploy`。脚本不会去动你的 shell 配置，该加的 PATH 那行它会打出来。
+默认装到 `~/.local/bin/fundeploy`。装机脚本会先用 `sha256sum` 或 `shasum` 核对 `SHA256SUMS`，缺少校验工具、清单或对应条目时中止安装。脚本不会去动你的 shell 配置，该加的 PATH 那行它会打出来。
 
 可选参数与环境变量：
 
@@ -35,8 +35,7 @@ GitHub 连不上时脚本会自动改用 Gitee 上的镜像，不用额外设置
 慢就直接点名：
 
 ```bash
-FUNDEPLOY_RELEASE_SOURCE=gitee \
-  curl -fsSL https://gitee.com/farfarfun/fundeploy/raw/master/install.sh | sh
+curl -fsSL https://gitee.com/farfarfun/fundeploy/raw/master/install.sh | FUNDEPLOY_RELEASE_SOURCE=gitee sh
 ```
 
 连 `raw.githubusercontent.com` 都拿不到脚本本身时，就用上面这个 Gitee 的地址
@@ -109,7 +108,7 @@ fundeploy upgrade --version 0.2.0   # 装指定版本，比当前旧也照做（
 | APT | `apt-get update` 后 `apt-get install fundeploy`（按需加 sudo） |
 | cargo | `cargo install fundeploy --force --locked`（从源码编，慢） |
 
-自己管的那条路：换下来的新二进制会先跑一次 `--version` 确认能起来，再原子替换掉自己；
+直接从 Release 升级时必须通过 SHA-256 校验。新二进制会先跑一次 `--version` 确认能起来，再原子替换掉自己；
 跑不起来就原样不动。
 
 交给包管理器的那几条路，跑完会再问一次它那边现在装着哪一版再下结论——`brew upgrade`
@@ -176,6 +175,8 @@ Python 包默认通过 `uv pip install` 安装和升级：已有 CLI 时复用�
 | `funflix` | funflix 前后端（18810 / 8810） |
 | `funread` | funread 前后端（18811 / 8811） |
 | `funmill` | funmill 任务执行 API（8813 / 8812） |
+| `frps` | [FRP 服务端](#frp)，默认监听 127.0.0.1:7000 |
+| `frpc` | [FRP 客户端](#frp)，主动连接 frps，按名称配置 TCP 映射 |
 | `funclash` | FunClash 代理客户端与远程网页面板（8818） |
 | `new-api` | new-api 中转网关（8801） |
 | `code-server` | 浏览器里的 VS Code（8803） |
@@ -192,7 +193,7 @@ Courseware 使用团队的 funpy / `@farfarfun` npm 源，安装前需配置源�
 Courseware 默认前端端口为 8817，避免与 funlesson 的 8814 冲突；已有 8814/frpc 入口可设置 `COURSEWARE_FRONTEND_PORT=8814`（并同步后端 `CW_PUBLIC_ORIGIN`）。`COURSEWARE_BACKEND_PORT` 会自动传入前端代理目标。frpc 只需转发前端端口，后端来源配置填写实际公网入口。升级前备份数据库和课程文件；数据库迁移需显式运行 `courseware-api init`，`rollback` 只回退软件包，不自动回退数据结构。
 新服务的目录与配置约定见 [开发规范](docs/development.md)。
 
-除 Casdoor 外，服务默认只监听回环地址。Casdoor 上游会绑定所有网卡，启动前必须
+除 Casdoor 和 Linux 上的 FunClash 面板外，服务默认只监听回环地址。Casdoor 上游会绑定所有网卡，启动前必须
 阻止公网访问 TCP 8805；其他服务要对外暴露就显式设对应的 `*_HOST` / `*_ADDRESS`
 环境变量。
 
@@ -214,12 +215,17 @@ fundeploy service farfarfun-web status
 指定包版本；运行配置和 PID、日志仍由上游 CLI 管理。
 
 多进程的服务（前后端一体的那几个）只提供合并命令：一条 `start` 把该起的都起来，
-一条 `stop` 全停掉。换包前会先停服、装完按原状态起回来——在跑着的进程底下换全局包，
-Node 还开着那棵树里的文件。
+一条 `stop` 全停掉。换全局包之前会停服，安装完成后按原状态启动。
 
-`stop` 会复查 TCP 监听端口。fundeploy 能核实进程属于该服务时，终端会询问是否清理残留，无人值守时自动清理。PID 文件或端口指向归属未知的进程时，交互终端会显示 PID、进程名和来源，并询问是否终止。回车默认保留，明确同意后只终止该 PID。无人值守时保留进程并中止重启。用 `fundeploy port-kill <端口> --list` 可以查看占用者。
+`new-api`、`code-server`、`sub2api`、`casdoor`、`frpc`、`frps` 会先下载、解包并检查新程序，通过后才停服切换。
+原来在运行的服务会重新启动并检查监听端口或托管进程。切换、安装收尾、启动或写版本记录失败时，会尝试恢复原程序和运行状态。
+如果自动恢复失败，错误信息会指出保留备份的临时目录。回退只涉及程序，升级前请单独备份数据。
 
-`FUNDEPLOY_STOP_KILL_PORT_YES=1` 可以跳过已确认归属的残留进程提示。Paperclip 重启时先执行 `stop`，端口释放后再启动并检查 `/api/health`。
+`stop` 会复查 PID 和 TCP 监听端口。已确认归属的残留进程直接清理。归属不明时，交互终端会显示 PID、进程名和来源，逐个询问是否终止。
+**回车默认 Yes，无人值守时也按 Yes 处理**，只终止对应 PID。选择 No 会保留进程并中止本次重启。
+可用 `fundeploy port-kill <端口> --list` 预先查看占用者。`FUNDEPLOY_STOP_KILL_PORT_YES=1` 可以跳过交互确认。
+
+Paperclip 重启时先执行 `stop`，端口释放后再启动并检查 `/api/health`。
 停止时会等待运行中的任务退出，fundeploy 托管模式的等待上限由
 `PAPERCLIP_STOP_TIMEOUT_SEC` 控制（默认 300 秒）。
 
@@ -241,7 +247,8 @@ fundeploy service funmill cli --help            # 原样透传参数给 funmill
 
 `funmill` 启动前会同时检查环境变量与 `~/.farfarfun/funmill/api/api.env`（或 `FUNMILL_CONFIG`）中的 `FUNMILL_API_KEY`；执行 `FUNMILL_UPGRADE_BACKEND=1 fundeploy service funmill upgrade` 可在升级 `funmill-api` 时一并升级编排后端。
 
-`funclash` 支持安装、升级、回退与启动远程面板。启动后会打印完整的本机链接（含 `#token=...`），开启局域网访问时也会打印局域网链接。
+`funclash` 支持安装、升级、回退与启动远程面板。Linux 默认允许局域网访问，仅需本机访问时请设置 `FUNCLASH_ALLOW_LAN=0`。
+`start` 和 `status` 在终端显示完整链接，重定向输出时隐藏令牌。显式运行 `fundeploy service funclash url` 始终显示完整链接，请勿将其写入公开日志。
 
 ```bash
 fundeploy service funclash install   # 安装（Linux 优先 .deb/.rpm 或 apt 源，无 root 走 AppImage；macOS 走 Homebrew cask）
@@ -261,6 +268,49 @@ Linux 以无界面模式启动，可用 `FUNCLASH_PANEL_PORT`（默认 `8818`）
 可用 `PAPERCLIP_HTTPS_PROXY=http://127.0.0.1:7890` 加速官方源。npm 全局安装不保留
 managed payload，因此不支持 `rollback`。
 
+#### FRP
+
+`frps` 和 `frpc` 分别从 [官方发布页](https://github.com/fatedier/frp/releases) 安装并校验 SHA-256。
+默认安装最新可用版本，也可用 `install --version 0.72.1` 指定版本。首次安装只生成配置，不自动启动或创建映射。
+
+**同机试用**时，两端按默认地址安装会共用随机生成的令牌。若先把本机 `frps` 的监听端口改为其他值，首次安装的 `frpc` 会沿用该端口。假设本机已有 Web 服务监听 8817，下面将它映射到服务端的 18817。
+
+```bash
+fundeploy service frps install
+fundeploy service frpc install
+fundeploy service frpc config --name courseware --local-port 8817 --remote-port 18817
+fundeploy service frps start
+fundeploy service frpc start
+fundeploy service frpc status
+curl http://127.0.0.1:18817/
+```
+
+**跨主机部署**时，在服务端安装 `frps`，在运行本地应用的机器上安装 `frpc`。分别运行
+`fundeploy service frps config` 和 `fundeploy service frpc config`，按提示输入同一个强随机令牌。
+服务端的监听 IP 填客户端能访问的本机网卡地址，客户端填写对应的 IP 或域名。
+无人值守时可通过密钥管理工具在两台机器上为下列命令注入相同的 `FRP_TOKEN`。切换到新的远端地址时需重新提供令牌。
+
+```bash
+# 服务端，示例地址替换成实际网卡 IP
+fundeploy service frps config --bind-addr 192.168.1.10 --bind-port 7000 --proxy-bind-addr 127.0.0.1
+fundeploy service frps start
+
+# 客户端
+fundeploy service frpc config --server-addr 192.168.1.10 --server-port 7000 \
+  --name courseware --local-ip 127.0.0.1 --local-port 8817 --remote-port 18817
+fundeploy service frpc start
+```
+
+防火墙只允许受信任的客户端连接服务端 TCP 7000。映射端口默认只在服务端回环地址监听。
+如需发布 Web 服务，可在服务端用 Caddy 或 Nginx 反向代理到 `127.0.0.1:18817`，配置 HTTPS 和访问控制。
+更改 `--proxy-bind-addr` 会影响所有映射端口，请先限制其可访问来源。
+
+重复使用同一个 `--name` 会更新对应的 TCP 映射。用 `config --help` 查看参数。高级设置或删除映射可编辑
+`~/.farfarfun/frps/data/frps.toml` 和 `~/.farfarfun/frpc/data/frpc.toml`。可以通过
+`FRPS_SERVICE_HOME`、`FRPC_SERVICE_HOME` 指定各自的绝对根目录。配置文件权限为 `0600`，升级和回退保留原文件。
+已安装时，`config` 先调用官方 `verify`，通过后才替换配置。修改后对运行中的服务执行 `restart`。
+`frpc status` 检查客户端进程，实际连通性请在服务端访问映射端口验证。日志位于对应服务目录的 `log/main.log`。
+
 ### 开发工具链 `fundeploy dev`
 
 ```bash
@@ -274,7 +324,7 @@ fundeploy dev python status   # Python 多版本虚拟环境
 `uninstall`。`status` 会把「官方包装在哪儿」和「PATH 上实际用的是哪个」分开列——
 这两者不一致是最常见的「我明明装了」。
 
-`fundeploy dev python` 管的是 `~/opt` 下按版本号分开的 Python 虚拟环境。
+`fundeploy dev python` 管的是 `~/opt` 下按版本号分开的 Python 虚拟环境。版本号使用 `3.12` 这样的主次版本。卸载和强制重建前会检查 `pyvenv.cfg`、`bin/python` 及目录是否为符号链接。
 
 ### 换源 `fundeploy source`
 
@@ -287,8 +337,10 @@ fundeploy source pip reset    # 恢复官方源
 fundeploy source pip add 自己的源 https://...
 ```
 
-覆盖 `pip`（同步写入 `pip.conf` 与 `uv.toml`，pip / uv / poetry / pdm 全生效）、`npm`（pnpm / yarn / bun 共用）、
-`brew`（配方 API、bottle 二进制、brew 仓库三处一起换）、`cargo`、`go`。
+覆盖 `pip`、`npm`、`brew`、`cargo`、`go`。pip 换源同时更新 `pip.conf` 和 `uv.toml`，
+遇到手写的 uv 默认源或格式冲突时会提示并跳过 uv 同步。重置保留 `extra-index-url` 和私有源。
+包含用户信息、查询参数或片段的地址不会在换源输出中回显，也不会同步到 Homebrew 的 shell 配置。
+自定义源文件和 pip、uv、npm 的用户配置写入时使用 `0600` 权限。
 
 ### 工具 `fundeploy tool`
 

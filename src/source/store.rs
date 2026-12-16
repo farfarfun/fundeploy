@@ -5,7 +5,7 @@
 //! 参与列表与测速。
 
 use std::collections::BTreeMap;
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -42,7 +42,7 @@ fn load(p: &Path) -> Result<File> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(File::new()),
         Err(e) => return Err(e).with_context(|| format!("读不了 {}", p.display())),
     };
-    toml::from_str(&text).with_context(|| format!("自定义源配置格式有误: {}", p.display()))
+    toml::from_str(&text).map_err(|_| anyhow::anyhow!("自定义源配置格式有误: {}", p.display()))
 }
 
 /// 锁住目录直到替换完成：两个同时启动的 add 都必须读到上一次写入。
@@ -67,14 +67,7 @@ fn edit(change: impl FnOnce(&mut File) -> bool) -> Result<bool> {
     if !change(&mut file) {
         return Ok(false);
     }
-    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
-    if let Ok(meta) = path.metadata() {
-        staged.as_file().set_permissions(meta.permissions())?;
-    }
-    staged.write_all(toml::to_string_pretty(&file)?.as_bytes())?;
-    staged
-        .persist(&path)
-        .with_context(|| format!("写不了 {}", path.display()))?;
+    crate::common::fs::write_atomic_mode(&path, &toml::to_string_pretty(&file)?, Some(0o600))?;
     Ok(true)
 }
 
@@ -106,9 +99,7 @@ pub fn add(source: &str, name: &str, url: &str, label: Option<&str>) -> Result<(
     if name.is_empty() {
         bail!("源名是空的");
     }
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        bail!("{url} 不是 http(s) 地址");
-    }
+    super::validate_url(url)?;
     let entry = Entry {
         name: name.to_string(),
         label: label.unwrap_or("自定义").to_string(),

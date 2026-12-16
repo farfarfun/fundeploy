@@ -1,8 +1,8 @@
 //! 交互配置与模型发现。
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read};
 use std::os::fd::AsRawFd;
-use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -412,20 +412,13 @@ fn edit_config(path: &Path, edit: impl FnOnce(Option<&str>) -> Result<String>) -
         return Err(std::io::Error::last_os_error()).context("无法锁定配置目录");
     }
     let updated = read_config(&path, edit)?;
-    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
-    staged
-        .as_file()
-        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    writeln!(staged, "{}", updated.trim_end())?;
-    staged
-        .persist(&path)
-        .with_context(|| format!("写不了 {display}"))?;
-    Ok(())
+    crate::common::fs::write_atomic_mode(&path, &format!("{}\n", updated.trim_end()), Some(0o600))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn config() -> Config {
         Config {

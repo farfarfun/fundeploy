@@ -4,9 +4,10 @@
 //! - `install` / `upgrade` / `rollback`：Linux 优先走 GitHub Release `.deb`/`.rpm`（或已配置的 apt 源）
 //!   以自动补齐 Xvfb/GTK 运行依赖，无 root 或显式指定时走免 root AppImage；macOS 走 Homebrew cask。
 //! - `start` / `run`：Linux 默认开启远程面板与局域网访问，macOS 使用桌面应用设置。
-//!   端口就绪后输出完整的本机和局域网面板访问链接（含 `#token=...`）。
+//!   端口就绪后显示面板链接，重定向时隐藏令牌。
 //! - `stop` / `restart` / `status` / `uninstall`：PID 文件 + 端口校验收尾，并支持 `url` / `open` / `logs` 额外动作。
 
+use std::io::IsTerminal;
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -17,7 +18,7 @@ use std::time::Instant;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 
-use super::{force_free_port, format_tail, uninstall_env_var, Extra, Service};
+use super::{force_free_port, uninstall_env_var, Extra, Service};
 #[cfg(not(target_os = "macos"))]
 use super::{wait_for_pid_listener, ListenWait};
 use crate::common::asset;
@@ -250,9 +251,6 @@ impl Funclash {
     }
 
     fn owns_pid(&self, pid: i32) -> bool {
-        if proc::read_pid_file(&self.pid_file()) == Some(pid) {
-            return true;
-        }
         let data_marker = self.data_dir.to_string_lossy();
         let cmdline = read_cmdline(pid).unwrap_or_default();
         let lower = cmdline.to_ascii_lowercase();
@@ -579,8 +577,8 @@ impl Funclash {
         }
     }
 
-    fn print_panel_links(&self, running: bool) {
-        let Some(info) = self.resolve_panel_info() else {
+    fn print_panel_links(&self, info: Option<&PanelSettings>, running: bool, explicit: bool) {
+        let Some(info) = info else {
             #[cfg(target_os = "macos")]
             ui::warn("未能读取到面板访问令牌。请在 FunClash「设置 → 常规 → 远程面板」中复制链接。");
             #[cfg(not(target_os = "macos"))]
@@ -591,7 +589,13 @@ impl Funclash {
             return;
         };
 
-        let local_url = format_panel_url("127.0.0.1", info.port, &info.token);
+        let token = if explicit || std::io::stdout().is_terminal() {
+            &info.token
+        } else {
+            ui::hint("已隐藏面板令牌。完整链接请运行 fundeploy service funclash url。");
+            "***"
+        };
+        let local_url = format_panel_url("127.0.0.1", info.port, token);
         let lan_ips = if info.allow_lan {
             detect_lan_ipv4s()
         } else {
@@ -605,11 +609,11 @@ impl Funclash {
             if lan_ips.is_empty() {
                 ui::info(format!(
                     "  局域网访问: http://<本机局域网IP>:{}/#token={}",
-                    info.port, info.token
+                    info.port, token
                 ));
             } else {
                 for ip in &lan_ips {
-                    let lan_url = format_panel_url(&ip.to_string(), info.port, &info.token);
+                    let lan_url = format_panel_url(&ip.to_string(), info.port, token);
                     ui::info(format!("  局域网访问: {lan_url}"));
                 }
             }
@@ -629,7 +633,7 @@ impl Funclash {
 
     fn extra_url(&self) -> Result<()> {
         let running = self.is_running();
-        self.print_panel_links(running);
+        self.print_panel_links(self.resolve_panel_info().as_ref(), running, true);
         Ok(())
     }
 
@@ -657,6 +661,20 @@ impl Funclash {
         Ok(())
     }
 
+    fn log_tail(&self, lines: usize) -> String {
+        let tail = super::format_tail(&self.log_file(), lines);
+        if std::io::stdout().is_terminal() && std::io::stderr().is_terminal() {
+            return tail;
+        }
+        tail.lines()
+            .map(|line| match line.split_once("#token=") {
+                Some((prefix, _)) => format!("{prefix}#token=***"),
+                None => line.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     fn extra_logs(&self, args: &[String]) -> Result<()> {
         let mut lines: usize = 60;
         let mut iter = args.iter();
@@ -676,7 +694,7 @@ impl Funclash {
             ui::info("请在 FunClash 桌面应用的「日志」页面查看运行日志。");
         } else {
             ui::heading(format!("FunClash 日志（{}）", self.log_file().display()));
-            ui::info(format_tail(&self.log_file(), lines));
+            ui::info(self.log_tail(lines));
         }
         Ok(())
     }
@@ -819,7 +837,7 @@ impl Service for Funclash {
                 );
             }
             ui::ok(format!("FunClash 面板已在运行（端口 {panel_port}）。"));
-            self.print_panel_links(true);
+            self.print_panel_links(self.resolve_panel_info().as_ref(), true, false);
             return Ok(());
         }
 
@@ -853,7 +871,7 @@ impl Service for Funclash {
                 sp.tick();
                 std::thread::sleep(Duration::from_millis(300));
             }
-            self.print_panel_links(true);
+            self.print_panel_links(self.resolve_panel_info().as_ref(), true, false);
             Ok(())
         }
 
@@ -875,13 +893,13 @@ impl Service for Funclash {
             {
                 ListenWait::Listening => {
                     ui::ok("FunClash 远程面板已启动。");
-                    self.print_panel_links(true);
+                    self.print_panel_links(self.resolve_panel_info().as_ref(), true, false);
                     ui::hint(format!("日志: {}", self.log_file().display()));
                     Ok(())
                 }
                 ListenWait::Exited => {
                     let _ = std::fs::remove_file(self.pid_file());
-                    let tail = format_tail(&self.log_file(), 40);
+                    let tail = self.log_tail(40);
                     bail!(
                         "FunClash 启动后提前退出。\n最近日志（{}）:\n{tail}\n\
                          提示: AppImage 方式需安装 xvfb / xauth / dbus / libgtk-3-0 等依赖，建议使用 deb/rpm 安装。",
@@ -889,7 +907,7 @@ impl Service for Funclash {
                     )
                 }
                 ListenWait::TimedOut => {
-                    let tail = format_tail(&self.log_file(), 40);
+                    let tail = self.log_tail(40);
                     bail!(
                         "等待 FunClash 面板监听 127.0.0.1:{} 超时（PID {pid}）。\n最近日志（{}）:\n{tail}",
                         self.port,
@@ -924,13 +942,7 @@ impl Service for Funclash {
 
     fn stop(&self) -> Result<()> {
         let was_running = self.is_running();
-        if let Some(pid) = proc::read_pid_file(&self.pid_file()) {
-            if proc::is_alive(pid) {
-                ui::step(format!("停止 FunClash 面板（PID {pid}）"));
-                proc::stop_pid(pid, STOP_GRACE, true)?;
-            }
-            let _ = std::fs::remove_file(self.pid_file());
-        }
+        proc::stop_owned_pid_file(&self.pid_file(), STOP_GRACE, true, |pid| self.owns_pid(pid))?;
 
         force_free_port("FunClash 面板", "127.0.0.1", self.panel_port(), |pid| {
             self.owns_pid(pid)
@@ -952,7 +964,11 @@ impl Service for Funclash {
     fn status(&self) -> Result<()> {
         let binary = self.resolve_binary();
         let version = self.installed_version();
-        let panel_port = self.panel_port();
+        let info = self.resolve_panel_info();
+        #[cfg(target_os = "macos")]
+        let panel_port = info.as_ref().map_or(self.port, |panel| panel.port);
+        #[cfg(not(target_os = "macos"))]
+        let panel_port = self.port;
         let listening = port::is_listening("127.0.0.1", panel_port);
         let pid = proc::read_pid_file(&self.pid_file()).filter(|&p| proc::is_alive(p));
         let running = listening || pid.is_some();
@@ -982,10 +998,7 @@ impl Service for Funclash {
         if let Some(p) = pid {
             card = card.row("PID", p.to_string());
         }
-        let lan_label = self
-            .resolve_panel_info()
-            .map(|s| s.allow_lan)
-            .unwrap_or(self.allow_lan);
+        let lan_label = info.as_ref().map(|s| s.allow_lan).unwrap_or(self.allow_lan);
         card = card.row(
             "局域网访问",
             if lan_label {
@@ -1002,8 +1015,8 @@ impl Service for Funclash {
         }
         card.print();
 
-        if running || self.resolve_panel_info().is_some() {
-            self.print_panel_links(running);
+        if running || info.is_some() {
+            self.print_panel_links(info.as_ref(), running, false);
         }
         Ok(())
     }

@@ -452,17 +452,22 @@ mod tests {
 
     #[test]
     fn 按标识词核实进程归属() {
-        // 用分号避免 dash 把单条命令直接 exec 成 sleep 而覆盖掉参数里的 funflix-api。
-        let mut child = std::process::Command::new("sh")
-            .args(["-c", "sleep 30; true", "funflix-api"])
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+
+        // 等 shell 就绪再查命令行，关闭输入管道即可退出，不留下 sleep 子进程。
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "printf x; read -r line", "funflix-api"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap();
+        child.stdout.take().unwrap().read_exact(&mut [0]).unwrap();
         let pid = child.id() as i32;
         assert!(process_matches_tokens(pid, &["funflix-api".into()]));
         assert!(!process_matches_tokens(pid, &["funread-api".into()]));
         assert!(!process_matches_tokens(pid, &[]));
-        let _ = child.kill();
-        let _ = child.wait();
+        child.wait().unwrap();
     }
 
     #[test]

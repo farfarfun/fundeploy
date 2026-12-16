@@ -344,44 +344,46 @@ pub fn expected_sha256(checksums: &str, filename: &str) -> Option<String> {
     None
 }
 
-/// 校验下载下来的文件。
-///
-/// 查不到校验和时只警告不拦——上游不是每个 release 都带 checksums.txt，硬拦会让
-/// 安装在完全正常的版本上失败。但对得上却不匹配必须当硬错误。
-pub fn verify(path: &Path, checksums: Option<&str>, filename: &str) -> Result<()> {
-    let Some(sums) = checksums else {
-        ui::warn("未取到 checksums.txt，跳过校验。");
-        return Ok(());
-    };
-    let Some(want) = expected_sha256(sums, filename) else {
-        ui::warn(format!(
-            "checksums.txt 里没有 {filename} 的条目，跳过校验。"
-        ));
-        return Ok(());
-    };
-    let got = sha256(path)?;
+/// 对承诺发布校验和的项目，清单和本平台的条目都必须存在。
+pub(crate) fn verify_required(got: &str, sums: Option<&str>, filename: &str) -> Result<()> {
+    let want = sums
+        .and_then(|text| expected_sha256(text, filename))
+        .with_context(|| format!("{filename} 缺少可用的上游 SHA-256 校验和，已取消安装"))?;
+    check_digest(got, &want, filename)
+}
+
+fn check_digest(got: &str, want: &str, filename: &str) -> Result<()> {
     if got != want {
         bail!("{filename} 校验失败\n  期望 {want}\n  实际 {got}");
     }
     Ok(())
 }
 
-/// 校验已经算好的 sha256 摘要，免去再次全盘读取文件。
-pub fn verify_hash(got: &str, checksums: Option<&str>, filename: &str) -> Result<()> {
-    let Some(sums) = checksums else {
-        ui::warn("未取到 checksums.txt，跳过校验。");
-        return Ok(());
-    };
-    let Some(want) = expected_sha256(sums, filename) else {
-        ui::warn(format!(
-            "checksums.txt 里没有 {filename} 的条目，跳过校验。"
-        ));
-        return Ok(());
-    };
-    if got != want {
-        bail!("{filename} 校验失败\n  期望 {want}\n  实际 {got}");
+/// 校验下载下来的文件。
+///
+/// 查不到校验和时只警告不拦——上游不是每个 release 都带 checksums.txt，硬拦会让
+/// 安装在完全正常的版本上失败。但对得上却不匹配必须当硬错误。
+pub fn verify(path: &Path, checksums: Option<&str>, filename: &str) -> Result<()> {
+    if let Some(want) = optional_digest(checksums, filename) {
+        check_digest(&sha256(path)?, &want, filename)?;
     }
     Ok(())
+}
+
+/// 校验已经算好的 sha256 摘要，免去再次全盘读取文件。
+pub fn verify_hash(got: &str, checksums: Option<&str>, filename: &str) -> Result<()> {
+    if let Some(want) = optional_digest(checksums, filename) {
+        check_digest(got, &want, filename)?;
+    }
+    Ok(())
+}
+
+fn optional_digest(checksums: Option<&str>, filename: &str) -> Option<String> {
+    let want = checksums.and_then(|sums| expected_sha256(sums, filename));
+    if want.is_none() {
+        ui::warn(format!("未取到 {filename} 的校验和，跳过校验。"));
+    }
+    want
 }
 
 #[cfg(test)]
@@ -490,6 +492,16 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("校验失败"), "实际: {err}");
+    }
+
+    #[test]
+    fn 强制校验必须匹配目标附件() {
+        let sha = "a".repeat(64);
+        let sums = format!("{sha}  pkg");
+        assert!(verify_required(&sha, None, "pkg").is_err());
+        assert!(verify_required(&sha, Some(&sums), "other").is_err());
+        assert!(verify_required(&"b".repeat(64), Some(&sums), "pkg").is_err());
+        verify_required(&sha, Some(&sums), "pkg").unwrap();
     }
 
     #[test]

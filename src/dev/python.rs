@@ -5,7 +5,7 @@
 //! 里面预装同一组基础包。装法只有一种，动作也不一样（要按版本号来），硬塞进那个
 //! trait 只会让两边都变形。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
@@ -51,7 +51,13 @@ fn pick(version: Option<&str>) -> Result<String> {
         .or_else(|| env::opt("FUNDEPLOY_PYTHON_VERSION"))
         .unwrap_or_else(|| DEFAULT.to_string());
     let v = v.trim().to_string();
-    if v.is_empty() || !v.chars().all(|c| c.is_ascii_digit() || c == '.') {
+    // 目录名没有分隔符，主版本固定一位，避免 31.2 与 3.12 指向同一目录。
+    if !v.split_once('.').is_some_and(|(major, minor)| {
+        matches!(major.as_bytes(), [b'1'..=b'9'])
+            && !minor.is_empty()
+            && (minor == "0" || !minor.starts_with('0'))
+            && minor.bytes().all(|b| b.is_ascii_digit())
+    }) {
         bail!("Python 版本号写法不对: {v}（形如 3.12）");
     }
     Ok(v)
@@ -108,14 +114,30 @@ pub fn list() -> Result<()> {
     Ok(())
 }
 
+fn check_venv(path: &Path) -> Result<()> {
+    if path.is_symlink() || !path.join("pyvenv.cfg").is_file() || !path.join("bin/python").is_file()
+    {
+        bail!(
+            "{} 不是可管理的 Python 虚拟环境，已保留原目录。",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 /// 建环境并装基础包。`force` 时先删掉重建。
 pub fn install(version: Option<&str>, force: bool) -> Result<()> {
     let v = pick(version)?;
     let path = env_path(&v);
+    let exists = path.try_exists()?;
+    if exists || path.is_symlink() {
+        check_venv(&path)?;
+    }
     let uv = uv()?;
 
-    if path.exists() {
+    if exists {
         if force {
+            check_venv(&path)?;
             fs::guard_removable(&path)?;
             ui::step(format!("删掉重建 {}", path.display()));
             std::fs::remove_dir_all(&path).with_context(|| format!("删不掉 {}", path.display()))?;
@@ -129,28 +151,13 @@ pub fn install(version: Option<&str>, force: bool) -> Result<()> {
         }
     }
 
-    if !path.exists() {
+    if !path.try_exists()? {
         std::fs::create_dir_all(root())?;
         ui::step(format!("建 Python {v} 环境: {}", path.display()));
         cmd::run([&uv, "venv", &path.to_string_lossy(), "--python", &v])?;
     }
 
-    let py = path.join("bin").join("python");
-    let pkgs = packages();
-    if pkgs.is_empty() {
-        ui::info("没有要装的基础包。");
-    } else {
-        ui::step(format!("装基础包: {}", pkgs.join(" ")));
-        let mut argv = vec![uv.clone(), "pip".into(), "install".into()];
-        argv.extend(pkgs);
-        argv.extend([
-            "--python".into(),
-            py.to_string_lossy().into_owned(),
-            "-U".into(),
-        ]);
-        cmd::run(&argv)?;
-    }
-
+    install_packages(&uv, &path)?;
     ui::ok(format!("Python {v} 环境就绪: {}", path.display()));
     // 子进程改不了父 shell 的环境变量，所以这里只能给出命令让人自己执行。
     // Bash 版在自己的进程里 source 了一遍 activate 然后报「环境已激活！」——
@@ -163,39 +170,35 @@ pub fn install(version: Option<&str>, force: bool) -> Result<()> {
 pub fn update(version: Option<&str>) -> Result<()> {
     let v = pick(version)?;
     let path = env_path(&v);
-    let py = path.join("bin").join("python");
-    if !py.is_file() {
-        bail!(
-            "{} 还不是一个环境。先 `fundeploy dev python install --version {v}`。",
-            path.display()
-        );
-    }
-    let uv = uv()?;
+    check_venv(&path)?;
+    install_packages(&uv()?, &path)?;
+    ui::ok(format!("Python {v} 的基础包已是最新。"));
+    Ok(())
+}
+
+fn install_packages(uv: &str, path: &Path) -> Result<()> {
+    let py = path.join("bin/python");
     let pkgs = packages();
     if pkgs.is_empty() {
         ui::info("没有要更新的基础包。");
         return Ok(());
     }
     ui::step(format!("更新 {}: {}", path.display(), pkgs.join(" ")));
-    let mut argv = vec![uv, "pip".into(), "install".into()];
-    argv.extend(pkgs);
-    argv.extend([
-        "--python".into(),
-        py.to_string_lossy().into_owned(),
-        "-U".into(),
-    ]);
-    cmd::run(&argv)?;
-    ui::ok(format!("Python {v} 的基础包已是最新。"));
-    Ok(())
+    let mut argv = vec![uv, "pip", "install"];
+    argv.extend(pkgs.iter().map(String::as_str));
+    let python = py.to_string_lossy();
+    argv.extend(["--python", &python, "-U"]);
+    cmd::run(&argv)
 }
 
 pub fn uninstall(version: Option<&str>, yes: bool) -> Result<()> {
     let v = pick(version)?;
     let path = env_path(&v);
-    if !path.exists() {
+    if !path.try_exists()? {
         ui::info(format!("{} 本来就不存在。", path.display()));
         return Ok(());
     }
+    check_venv(&path)?;
     if !yes {
         ui::confirm_destructive(
             &format!("要删掉 {} 吗", path.display()),
@@ -238,9 +241,35 @@ mod tests {
 
     #[test]
     fn 怪字符的版本号不会被拼进路径() {
-        for bad in ["../../etc", "3.12; rm -rf /", "", "latest"] {
+        for bad in [
+            "../../etc",
+            "3.12; rm -rf /",
+            "",
+            "latest",
+            "3.1.2",
+            "3..12",
+            "31.2",
+            ".12",
+            "3.",
+            "312",
+            "3.012",
+        ] {
             assert!(pick(Some(bad)).is_err(), "{bad} 该被拦下");
         }
+    }
+
+    #[test]
+    fn 普通目录不能当作虚拟环境清理() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        std::fs::create_dir(path.join("bin")).unwrap();
+        std::fs::write(path.join("bin/python"), "").unwrap();
+        assert!(check_venv(path).is_err());
+        std::fs::write(path.join("pyvenv.cfg"), "").unwrap();
+        check_venv(path).unwrap();
+        let link = path.join("link");
+        std::os::unix::fs::symlink(path, &link).unwrap();
+        assert!(check_venv(&link).is_err());
     }
 
     #[test]

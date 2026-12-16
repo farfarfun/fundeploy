@@ -20,6 +20,7 @@ use super::airflow::Airflow;
 use super::casdoor;
 use super::celery::Celery;
 use super::daemon as daemon_family;
+use super::frp;
 use super::funclash::Funclash;
 use super::funmill::Funmill;
 use super::paperclip::Paperclip;
@@ -29,7 +30,7 @@ use super::Service;
 
 /// 静态服务表：`(服务名, 构造器)`。
 ///
-/// `names()` 和 `find()` 走这张表按需构造，避免单查一个服务时把 15 个服务全建一遍、
+/// `names()` 和 `find()` 走这张表按需构造，避免单查一个服务时把所有服务全建一遍、
 /// 读一堆无关的磁盘配置甚至触发别的服务的告警。
 type ServiceCtor = fn() -> Box<dyn Service>;
 
@@ -57,6 +58,8 @@ const SERVICES: &[(&str, ServiceCtor)] = &[
         || upstream_family::boxed(upstream::funread_web()),
     ),
     ("funmill", || upstream_family::boxed(Funmill::from_env())),
+    ("frpc", || daemon_family::boxed(frp::client())),
+    ("frps", || daemon_family::boxed(frp::server())),
     ("funclash", || Box::new(Funclash::from_env())),
     ("new-api", || daemon_family::boxed(daemon::new_api())),
     ("code-server", || {

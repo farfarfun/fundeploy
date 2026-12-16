@@ -192,6 +192,11 @@ fn farfarfun_website_uses_the_scoped_package_and_registry() {
                 continue;
             }
             assert!(output.status.success(), "{tool} {action}: {output:?}");
+            assert_eq!(
+                calls.lines().filter(|l| l.starts_with("ls -g ")).count(),
+                2,
+                "{calls}"
+            );
             let version = if action == "rollback" {
                 "0.1.8"
             } else {
@@ -218,6 +223,19 @@ fn farfarfun_website_uses_the_scoped_package_and_registry() {
             assert!(!calls.contains("config set"), "{calls}");
         }
     }
+}
+
+#[test]
+fn uninstall_failure_returns_nonzero() {
+    let env = MockNpmEnv::new("npm");
+    std::fs::write(&env.installed_file, "0.1.8").unwrap();
+    let output = env.run_farfarfun_web(
+        &["uninstall"],
+        &[("FUNDEPLOY_FARFARFUN_WEB_UNINSTALL_YES", "1")],
+    );
+    assert!(env.calls().contains("uninstall -g"));
+    assert!(!output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("已卸载"));
 }
 
 #[test]

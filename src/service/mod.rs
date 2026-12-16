@@ -28,6 +28,7 @@ pub mod casdoor;
 pub mod celery;
 pub mod config;
 pub mod daemon;
+pub mod frp;
 pub mod funclash;
 pub mod funmill;
 pub mod paperclip;
@@ -54,12 +55,6 @@ const START_TIMEOUT: Duration = Duration::from_secs(30);
 /// （daemon/venv 自己的 TERM→KILL，或者上游 stop 发的那个 TERM），还赖着
 /// 不走就别再陪它等下去。
 const FORCE_GRACE: Duration = Duration::from_secs(5);
-
-/// 在终端里也跳过「要不要按端口强停」这一问的开关。
-///
-/// 无人值守时本来就不问（见 [`ui::confirm_default_yes`]），这个变量是给盯着
-/// 终端、但不想每次 restart 都按一下回车的人用的。
-const ENV_KILL_PORT_YES: &str = proc::ENV_STOP_KILL_YES;
 
 pub use crate::Extra;
 
@@ -134,14 +129,6 @@ fn force_free_port(
             )?)
         };
         targets.push((h.pid, consent));
-    }
-    if targets.iter().any(|(_, consent)| consent.is_none())
-        && !ui::confirm_default_yes(
-            &format!("停止 {label} 在端口 {port} 已核实归属的残留进程吗"),
-            ENV_KILL_PORT_YES,
-        )
-    {
-        anyhow::bail!("已取消，{label} 的端口 {port} 仍在监听");
     }
     for (pid, consent) in targets {
         if !port::holders(port)

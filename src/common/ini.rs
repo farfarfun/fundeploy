@@ -79,6 +79,27 @@ impl Ini {
         }
     }
 
+    pub(crate) fn get_last(&self, key: &str) -> Option<String> {
+        self.scan()
+            .filter_map(|(section, _, line)| match line {
+                Line::Pair(k, v) if section.is_none() && k == key => Some(v),
+                _ => None,
+            })
+            .last()
+            .map(str::to_owned)
+    }
+
+    /// 无节配置用 KEY=VALUE，清除重复键，保留其他行的原始格式。
+    pub(crate) fn set_flat(&mut self, key: &str, value: &str) {
+        self.unset(None, key);
+        let end = self
+            .lines
+            .iter()
+            .position(|l| matches!(classify(l), Line::Section(_)))
+            .unwrap_or(self.lines.len());
+        self.lines.insert(end, format!("{key}={value}"));
+    }
+
     /// 只在键恰好出现一次时取值，适合安全敏感配置的启动校验。
     pub fn get_unique(&self, section: Option<&str>, key: &str) -> Option<&str> {
         let mut values = self.scan().filter_map(|(sec, _, line)| match line {
@@ -158,7 +179,7 @@ impl Ini {
         if !text.is_empty() {
             text.push('\n');
         }
-        crate::common::fs::write_atomic(path, &text)
+        crate::common::fs::write_atomic_mode(path, &text, Some(0o600))
     }
 }
 

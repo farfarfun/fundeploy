@@ -126,9 +126,9 @@ impl Source for Cargo {
             format!("replace-with = \"{ALIAS}\""),
             String::new(),
             format!("[source.{ALIAS}]"),
-            format!("registry = \"{}\"", m.url),
+            format!("registry = {}", toml_edit::Value::from(m.url.as_str())),
         ];
-        self.marker().write(&self.file(), &body)
+        self.marker().write_mode(&self.file(), &body, 0o600)
     }
 
     fn reset(&self) -> Result<()> {

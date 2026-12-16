@@ -13,7 +13,7 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use super::{Mirror, Source};
 use crate::common::ini::Ini;
@@ -43,23 +43,23 @@ impl Go {
     /// 装了 go 就用它自己的命令写：它知道 GOENV 在哪，也会顺手校验键名。
     /// 没装就直接写文件，等 go 装上之后这份配置照样生效。
     fn set(&self, pairs: &[(&str, &str)]) -> Result<()> {
-        if env::opt("FUNDEPLOY_GO_ENV").is_none() && cmd::has("go") {
+        if env::opt("FUNDEPLOY_GO_ENV").is_none()
+            && cmd::has("go")
+            && pairs.iter().all(|(_, v)| !super::sensitive_url(v))
+        {
             let mut argv = vec!["go".to_string(), "env".to_string(), "-w".to_string()];
             argv.extend(pairs.iter().map(|(k, v)| format!("{k}={v}")));
             return cmd::run(argv);
         }
         let path = self.file();
+        if path == std::path::Path::new("off") {
+            anyhow::bail!("GOENV=off，无法写入 Go 配置");
+        }
         let mut ini = Ini::load(&path)?;
         for (k, v) in pairs {
-            // go 自己写的是 `KEY=VALUE`（等号两边没空格），这里跟着它的格式，
-            // 免得同一个文件里两种风格混着。
-            ini.unset(None, k);
-            ini.set(None, k, v);
+            ini.set_flat(k, v);
         }
-        ini.save(&path)?;
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        std::fs::write(&path, text.replace(" = ", "="))
-            .with_context(|| format!("写不了 {}", path.display()))
+        ini.save(&path)
     }
 }
 
@@ -191,12 +191,15 @@ mod tests {
         let go = Go;
         std::fs::write(
             go.config_path(),
-            "GOPATH=/data/go\nGOPRIVATE=git.corp.com/*\n",
+            "GOPATH=/data/go = custom\nGOPRIVATE=git.corp.com/*\n",
         )
         .unwrap();
         go.apply(&go.lookup("tencent").unwrap()).unwrap();
         let ini = Ini::load(&go.config_path()).unwrap();
-        assert_eq!(ini.get(None, "GOPATH").as_deref(), Some("/data/go"));
+        assert_eq!(
+            ini.get(None, "GOPATH").as_deref(),
+            Some("/data/go = custom")
+        );
         assert_eq!(
             ini.get(None, "GOPRIVATE").as_deref(),
             Some("git.corp.com/*")

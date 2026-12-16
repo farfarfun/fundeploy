@@ -306,14 +306,8 @@ where
     apply_env(&mut c, env);
     // 让子进程自成进程组：超时时按 `-pgid` 整组强杀，避免像 `git ls-remote` 派生的
     // `ssh` 孙进程滞留并一直占着管道写端。
-    #[cfg(unix)]
-    unsafe {
-        use std::os::unix::process::CommandExt;
-        c.pre_exec(|| {
-            let _ = libc::setpgid(0, 0);
-            Ok(())
-        });
-    }
+    use std::os::unix::process::CommandExt;
+    c.process_group(0);
     let mut child = c
         .spawn()
         .with_context(|| format!("起不了进程: {}", render(&argv)))?;
@@ -325,15 +319,18 @@ where
 
     let deadline = Instant::now() + timeout;
     loop {
-        if let Some(st) = child
-            .try_wait()
-            .with_context(|| format!("等不到结果: {}", render(&argv)))?
-        {
-            return Ok(Some(Output {
-                code: st.code(),
-                stdout: out.join().unwrap_or_default(),
-                stderr: err.join().unwrap_or_default(),
-            }));
+        // 后代可能继承管道。两端读完再回收子进程，等待输出也受同一截止时间约束。
+        if out.is_finished() && err.is_finished() {
+            if let Some(st) = child
+                .try_wait()
+                .with_context(|| format!("等不到结果: {}", render(&argv)))?
+            {
+                return Ok(Some(Output {
+                    code: st.code(),
+                    stdout: out.join().unwrap_or_default(),
+                    stderr: err.join().unwrap_or_default(),
+                }));
+            }
         }
         if Instant::now() >= deadline {
             #[cfg(unix)]
@@ -744,6 +741,18 @@ mod tests {
             "实际等了 {:?}",
             t.elapsed()
         );
+    }
+
+    #[test]
+    fn 父进程已退出但后代仍持有管道也要超时() {
+        let started = Instant::now();
+        let out = try_run_timeout(
+            ["sh", "-c", "sleep 10 & exit 0"],
+            Duration::from_millis(250),
+        )
+        .unwrap();
+        assert!(out.is_none());
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

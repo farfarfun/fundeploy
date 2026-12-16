@@ -753,7 +753,7 @@ impl Upstream for Funmill {
             .as_deref()
             .and_then(|b| self.backend_version(b));
         // 复用默认升级流程（停服 -> 升 funmill-api -> post_install -> 起服）。
-        upgrade_upstream_default(self)?;
+        super::upstream::change_version(self, None)?;
 
         if let Some(b) = &self.backend {
             if env::flag("FUNMILL_UPGRADE_BACKEND", false) {
@@ -824,26 +824,6 @@ impl Upstream for Funmill {
             other => bail!("funmill 没有 {other} 这个动作"),
         }
     }
-}
-
-/// 调 `Upstream::upgrade` 的默认实现（避免在覆盖方法里递归调用自身）。
-fn upgrade_upstream_default(f: &Funmill) -> Result<()> {
-    struct DefaultUpgrade<'a>(&'a Funmill);
-    impl Upstream for DefaultUpgrade<'_> {
-        fn spec(&self) -> &ServiceSpec {
-            self.0.spec()
-        }
-        fn ensure_config(&self) -> Result<()> {
-            self.0.ensure_config()
-        }
-        fn post_install(&self) -> Result<()> {
-            self.0.post_install()
-        }
-        fn extra_status(&self) -> Result<()> {
-            self.0.extra_status()
-        }
-    }
-    DefaultUpgrade(f).upgrade()
 }
 
 /// 读取一个 funmill 设置：配置文件优先于环境变量（与上游 `funmill.api.config.load` 一致）。

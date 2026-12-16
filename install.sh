@@ -212,23 +212,15 @@ fi
 CONNECT_TIMEOUT=15
 RETRY=3
 
-# 校验。取不到清单或者本机没有 sha256 工具时只提醒不拦——那会让完全正常的安装
-# 失败；对得上却不匹配则必须停下。
-if fetch "${BASE}/SHA256SUMS" "${TMP}/SHA256SUMS" 2>/dev/null; then
-  WANT="$(tr -d '\r' <"${TMP}/SHA256SUMS" | awk -v n="${ASSET}" '$2 == n || $2 == "*" n {print tolower($1); exit}')"
-  GOT="$(sha256_of "${TMP}/${ASSET}" | tr '[:upper:]' '[:lower:]')"
-  if [ -z "${WANT}" ]; then
-    printf '警告: SHA256SUMS 里没有 %s，跳过校验。\n' "${ASSET}" >&2
-  elif [ -z "${GOT}" ]; then
-    printf '警告: 本机没有 sha256sum/shasum，跳过校验。\n' >&2
-  elif [ "${WANT}" != "${GOT}" ]; then
-    die "${ASSET} 校验失败
-  期望 ${WANT}
-  实际 ${GOT}"
-  fi
-else
-  printf '警告: 取不到 SHA256SUMS，跳过校验。\n' >&2
-fi
+# 自有发布包必须通过校验，验证完成后才能解包运行。
+fetch "$BASE/SHA256SUMS" "$TMP/SHA256SUMS" || die "取不到 SHA256SUMS，已取消安装"
+WANT="$(tr -d '\r' <"$TMP/SHA256SUMS" | awk -v n="$ASSET" '$2 == n || $2 == "*" n {print tolower($1); exit}')"
+[ -n "$WANT" ] || die "SHA256SUMS 里没有 $ASSET，已取消安装"
+GOT="$(sha256_of "$TMP/$ASSET" | tr '[:upper:]' '[:lower:]')"
+[ -n "$GOT" ] || die "无法计算 SHA-256，请安装 sha256sum 或 shasum"
+[ "$WANT" = "$GOT" ] || die "$ASSET 校验失败
+  期望 $WANT
+  实际 $GOT"
 
 tar -xzf "${TMP}/${ASSET}" -C "${TMP}" || die "${ASSET} 解不开"
 [ -f "${TMP}/fundeploy" ] && [ ! -L "${TMP}/fundeploy" ] || die "${ASSET} 里没有有效的 fundeploy"

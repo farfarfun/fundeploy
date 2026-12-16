@@ -208,6 +208,14 @@ impl Npm {
     /// registry 同主机且位于其路径前缀下的 HTTP tarball 改写为同路径 HTTPS，不改写
     /// 任意第三方地址；装完后核对已安装版本确与目标版本一致。
     pub fn install_package(&self, pkg: &str, version: Option<&str>) -> Result<()> {
+        self.install_and_check(pkg, version).map(drop)
+    }
+
+    pub(crate) fn install_and_check(
+        &self,
+        pkg: &str,
+        version: Option<&str>,
+    ) -> Result<Option<String>> {
         let effective_registry = self.effective_registry(pkg)?;
         let (spec, expected_version) = self.spec_with_version(pkg, version);
 
@@ -232,14 +240,15 @@ impl Npm {
             self.install_global(&spec)?;
         }
 
+        let installed = self.installed_version(pkg);
         if let Some(want) = expected_version.as_deref() {
-            match self.installed_version(pkg) {
+            match installed.as_deref() {
                 Some(actual) if actual == want => {}
                 Some(actual) => bail!("{pkg} 安装后版本不一致：期望 {want}，实际为 {actual}"),
                 None => bail!("{pkg} 安装命令已返回成功，但未查到已安装的 {want} 版本"),
             }
         }
-        Ok(())
+        Ok(installed)
     }
 
     /// 卸一个全局包。失败不报错，只返回 false——卸载时包本来就可能不在。

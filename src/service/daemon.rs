@@ -19,7 +19,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use std::path::{Path, PathBuf};
 
-use super::{force_free_port, uninstall_env_var, Service, START_TIMEOUT};
+use super::{force_free_port, uninstall_env_var, Extra, Service, START_TIMEOUT};
 use crate::common::fs::guard_removable;
 use crate::common::platform::Platform;
 use crate::common::{archive, cmd, download, github, port, proc};
@@ -51,6 +51,7 @@ pub struct Proc {
     pub bin: String,
     pub args: Vec<String>,
     pub host: String,
+    /// 0 表示没有本地监听端口，按托管 PID 判断运行状态。
     pub port: u16,
     /// 在哪个目录下跑。
     pub cwd: PathBuf,
@@ -151,7 +152,10 @@ impl DaemonSpec {
         (!v.is_empty()).then_some(v)
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
+        if !self.home.is_absolute() {
+            bail!("{} 服务目录必须是绝对路径", self.name);
+        }
         if self.procs.is_empty() {
             bail!("服务 {} 没有进程声明", self.name);
         }
@@ -186,6 +190,21 @@ pub trait Daemon {
     /// status 末尾追加的服务专属信息。
     fn extra_status(&self) -> Result<()> {
         Ok(())
+    }
+
+    fn extras(&self) -> &'static [Extra] {
+        &[]
+    }
+
+    fn extra(&self, name: &str, _args: &[String]) -> Result<()> {
+        bail!("{} 没有 {name} 这个动作", self.spec().name)
+    }
+
+    fn managed_pid(&self, p: &Proc) -> Option<i32> {
+        let spec = self.spec();
+        let path = spec.pid_file(p);
+        proc::read_pid_file(&path)
+            .filter(|&pid| proc::managed_process(pid, &path, &spec.app_dir()) == Some(true))
     }
 
     /// 实际生效的端口。
@@ -258,15 +277,11 @@ pub trait Daemon {
         let checksums = release
             .checksums_url()
             .and_then(|u| download::get_text(u).ok());
-        if self.require_checksum()
-            && checksums
-                .as_deref()
-                .and_then(|s| download::expected_sha256(s, &asset_name))
-                .is_none()
-        {
-            bail!("{asset_name} 缺少可用的上游 SHA-256 校验和，已取消安装");
+        if self.require_checksum() {
+            download::verify_required(&got_sha, checksums.as_deref(), &asset_name)?;
+        } else {
+            download::verify_hash(&got_sha, checksums.as_deref(), &asset_name)?;
         }
-        download::verify_hash(&got_sha, checksums.as_deref(), &asset_name)?;
 
         let staging = work.join("app");
         unpack(&downloaded, &asset_name, &staging, src)?;
@@ -286,19 +301,7 @@ pub trait Daemon {
         }
         self.validate_staging(&staging)?;
 
-        let app = spec.app_dir();
-        let old = swap_in(&app, &staging, work)?;
-        if let Err(e) = self.post_install() {
-            // post_install 失败时把旧 app 还原回来，不让一次坏包毁掉原安装。
-            if let Some(old_path) = &old {
-                let _ = std::fs::remove_dir_all(&app);
-                let _ = std::fs::rename(old_path, &app);
-            }
-            return Err(e);
-        }
-        std::fs::write(spec.version_file(), format!("{}\n", release.version()))
-            .with_context(|| format!("写版本记录失败: {}", spec.version_file().display()))?;
-        drop(work_dir);
+        activate(self, work_dir, release.version())?;
 
         ui::blank();
         ui::heading("已安装版本");
@@ -312,28 +315,7 @@ pub trait Daemon {
         spec.validate()?;
 
         let before = spec.installed_version();
-        let was_running = self.running();
-
-        if was_running {
-            ui::step("升级前服务在运行，先停服");
-            self.stop()?;
-            ui::blank();
-        }
-
-        // 停了服又没换成包，服务此刻是停的。不说清楚的话，操作者看到的是一条
-        // 安装报错，会以为「失败了所以什么都没变」，而实际上服务已经下线了。
-        self.install(None).map_err(|e| {
-            if was_running {
-                e.context(format!(
-                    "换包失败，而服务已经被停掉了——它现在是停的。\n\
-                     修好之后执行 `fundeploy service {} start` 把它拉起来。",
-                    spec.name
-                ))
-            } else {
-                e
-            }
-        })?;
-
+        self.install(None)?;
         ui::blank();
         ui::heading("版本变化");
         ui::info(format!(
@@ -343,14 +325,7 @@ pub trait Daemon {
             spec.installed_version().as_deref().unwrap_or("未知"),
         ));
 
-        ui::blank();
-        if was_running {
-            ui::step("升级前服务在运行，重新启动");
-            self.start()
-        } else {
-            ui::ok("升级完成（升级前服务没在运行，没有自动启动）。");
-            Ok(())
-        }
+        Ok(())
     }
 
     fn rollback(&self, version: &str) -> Result<()> {
@@ -364,35 +339,9 @@ pub trait Daemon {
             );
         }
 
-        let was_running = self.running();
-        if was_running {
-            ui::step("回退前服务在运行，先停服");
-            self.stop()?;
-            ui::blank();
-        }
-
-        self.install(Some(v)).map_err(|e| {
-            if was_running {
-                e.context(format!(
-                    "换包失败，而服务已经被停掉了——它现在是停的。\n\
-                     修好之后执行 `fundeploy service {} start` 把它拉起来。",
-                    spec.name
-                ))
-            } else {
-                e
-            }
-        })?;
-
-        ui::blank();
-        if was_running {
-            ui::step("回退前服务在运行，重新启动");
-            self.start()
-        } else {
-            ui::ok(format!(
-                "已回退到 {v}（回退前服务没在运行，没有自动启动）。"
-            ));
-            Ok(())
-        }
+        self.install(Some(v))?;
+        ui::ok(format!("已回退到 {v}。"));
+        Ok(())
     }
 
     fn start(&self) -> Result<()> {
@@ -404,7 +353,7 @@ pub trait Daemon {
 
         for p in &spec.procs {
             let port = self.effective_port(p);
-            if port::is_listening(&p.host, port) {
+            if port != 0 && port::is_listening(&p.host, port) {
                 if port::listener_pid(port)
                     .and_then(|pid| proc::managed_process(pid, &spec.pid_file(p), &spec.app_dir()))
                     != Some(true)
@@ -412,6 +361,16 @@ pub trait Daemon {
                     bail!("{}:{} 已有监听，无法确认归属，启动中止", p.host, port);
                 }
                 ui::info(format!("{} {}:{port} 已在运行，跳过。", p.label, p.host));
+                continue;
+            }
+            if let Some(pid) = self.managed_pid(p) {
+                if port != 0 {
+                    bail!(
+                        "{} 进程 {pid} 未监听端口 {port}，请用 restart 重启",
+                        p.label
+                    );
+                }
+                ui::info(format!("{} 已在运行（PID {pid}），跳过。", p.label));
                 continue;
             }
             self.spawn(p, port)?;
@@ -437,7 +396,10 @@ pub trait Daemon {
         // run 起的是全新一套。接管已有进程的话，前台一退就会把别人起的服务停掉。
         for p in &spec.procs {
             let port = self.effective_port(p);
-            if port::is_listening(&p.host, port) {
+            if self.managed_pid(p).is_some() {
+                bail!("{} 已在后台运行，请先停止。", p.label);
+            }
+            if port != 0 && port::is_listening(&p.host, port) {
                 bail!(
                     "{} 的端口 {port} 已被占用；run 不接管已有进程。\n\
                      要前台跑，先 `fundeploy service {} stop`。",
@@ -497,6 +459,7 @@ pub trait Daemon {
 
     fn stop(&self) -> Result<()> {
         let spec = self.spec();
+        spec.validate()?;
         // 逆序停：先停依赖别人的那个，它才不会在被依赖方消失后报一堆连接错误。
         let mut result = Ok(());
         for p in spec.procs.iter().rev() {
@@ -524,6 +487,7 @@ pub trait Daemon {
     /// 那些「正在做事，出了点意外」的场合。
     fn status(&self) -> Result<()> {
         let spec = self.spec();
+        spec.validate()?;
         let mut card = ui::Card::new(&spec.name);
 
         match spec.installed_version() {
@@ -535,14 +499,22 @@ pub trait Daemon {
         }
 
         let ports: Vec<u16> = spec.procs.iter().map(|p| self.effective_port(p)).collect();
-        let holders_map = port::holders_many(&ports);
+        let listeners: Vec<_> = ports.iter().copied().filter(|&port| port != 0).collect();
+        let holders_map = port::holders_many(&listeners);
 
         let mut up = 0usize;
         for (p, &port) in spec.procs.iter().zip(&ports) {
             let at = format!("{}:{port}", p.host);
-            let pid = proc::read_pid_file(&spec.pid_file(p)).filter(|&pid| {
-                proc::managed_process(pid, &spec.pid_file(p), &spec.app_dir()) == Some(true)
-            });
+            let pid = self.managed_pid(p);
+            if port == 0 {
+                card = if let Some(pid) = pid {
+                    up += 1;
+                    card.row_state(&p.label, ui::State::Up, format!("进程在运行 · PID {pid}"))
+                } else {
+                    card.row_state(&p.label, ui::State::Idle, "未运行")
+                };
+                continue;
+            }
             let listening = port::is_listening(&p.host, port);
 
             let (st, text) = match (pid, listening) {
@@ -642,13 +614,15 @@ pub trait Daemon {
     fn running(&self) -> bool {
         let spec = self.spec();
         spec.procs.iter().any(|p| {
-            if proc::read_pid_file(&spec.pid_file(p)).is_some_and(|pid| {
-                proc::managed_process(pid, &spec.pid_file(p), &spec.app_dir()) == Some(true)
-            }) {
+            if self.managed_pid(p).is_some() {
                 return true;
             }
+            let port = self.effective_port(p);
+            if port == 0 {
+                return false;
+            }
             // PID 文件没了也可能真是我们的进程（手工删过），认二进制。
-            port::listener_pid(self.effective_port(p))
+            port::listener_pid(port)
                 .and_then(|pid| proc::managed_process(pid, &spec.pid_file(p), &spec.app_dir()))
                 .unwrap_or(false)
         })
@@ -676,7 +650,7 @@ pub trait Daemon {
         Ok(argv)
     }
 
-    /// 后台起一个进程并等到端口真的在听。
+    /// 等待监听就绪，无监听端口的进程检查是否提前退出。
     fn spawn(&self, p: &Proc, port: u16) -> Result<()> {
         let spec = self.spec();
         if p.is_public() {
@@ -687,7 +661,11 @@ pub trait Daemon {
         }
         std::fs::create_dir_all(&p.cwd)
             .with_context(|| format!("建工作目录失败: {}", p.cwd.display()))?;
-        ui::step(format!("启动 {}，监听 {}:{port}", p.label, p.host));
+        if port == 0 {
+            ui::step(format!("启动 {}", p.label));
+        } else {
+            ui::step(format!("启动 {}，监听 {}:{port}", p.label, p.host));
+        }
 
         let log = spec.log_file(p);
         let argv = self.argv(p)?;
@@ -700,7 +678,16 @@ pub trait Daemon {
         let pid_file = spec.pid_file(p);
         proc::write_pid_file(&pid_file, pid)?;
 
-        match super::wait_for_pid_listener(&p.label, pid, &p.host, port, START_TIMEOUT) {
+        let state = if port == 0 {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            if proc::is_alive(pid) {
+                return Ok(());
+            }
+            super::ListenWait::Exited
+        } else {
+            super::wait_for_pid_listener(&p.label, pid, &p.host, port, START_TIMEOUT)
+        };
+        match state {
             super::ListenWait::Listening => Ok(()),
             super::ListenWait::Exited => {
                 let _ = std::fs::remove_file(&pid_file);
@@ -736,7 +723,11 @@ pub trait Daemon {
         let owns =
             |pid| proc::managed_process(pid, &spec.pid_file(p), &spec.app_dir()) == Some(true);
         proc::stop_owned_pid_file(&spec.pid_file(p), START_TIMEOUT, true, owns)?;
-        force_free_port(&p.label, &p.host, self.effective_port(p), owns)
+        let port = self.effective_port(p);
+        if port != 0 {
+            force_free_port(&p.label, &p.host, port, owns)?;
+        }
+        Ok(())
     }
 }
 
@@ -776,28 +767,69 @@ fn unpack(downloaded: &Path, asset_name: &str, staging: &Path, src: &Github) -> 
     }
 }
 
-/// 用新解出来的目录换掉 `app/`，返回旧版本的备份路径（随 `work` 一起清理或回滚）。
-///
-/// 先把旧的挪开再把新的改名过去，两步都是同一文件系统上的 rename。中间那一瞬
-/// `app/` 不存在，但服务此刻已经停了，没人会读到。
-fn swap_in(app: &Path, staging: &Path, work: &Path) -> Result<Option<PathBuf>> {
-    let old = work.join("app.old");
-    let had_old = app.exists();
-    if had_old {
-        std::fs::rename(app, &old).with_context(|| format!("挪开旧版本失败: {}", app.display()))?;
+/// 下载和验证全部完成后才停服。版本记录放在最后，失败时仍对应旧程序。
+fn activate(
+    service: &(impl Daemon + ?Sized),
+    work: tempfile::TempDir,
+    version: &str,
+) -> Result<()> {
+    let spec = service.spec();
+    let app = spec.app_dir();
+    let old = work.path().join("app.old");
+    let staged = work.path().join("app");
+    let had_old = app.try_exists()?;
+    let running = service.running();
+    if running {
+        ui::step("新包已就绪，停服切换版本");
+        service.stop()?;
     }
-    if let Some(parent) = app.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("建目录失败: {}", parent.display()))?;
-    }
-    if let Err(e) = std::fs::rename(staging, app) {
-        // 新的没铺上去，把旧的放回来——总比两头落空好。
-        if had_old && old.exists() {
-            let _ = std::fs::rename(&old, app);
+
+    let mut backed_up = false;
+    let mut switched = false;
+    let result = (|| -> Result<()> {
+        if had_old {
+            std::fs::rename(&app, &old).context("备份旧程序失败")?;
+            backed_up = true;
         }
-        return Err(anyhow!("启用新版本失败: {e}（已退回原来那份）"));
+        std::fs::rename(&staged, &app).context("启用新版本失败")?;
+        switched = true;
+        service.post_install()?;
+        if running {
+            service.start().context("新版本启动失败")?;
+        }
+        crate::common::fs::write_atomic(&spec.version_file(), &format!("{version}\n"))
+            .context("写版本记录失败")
+    })();
+    let Err(error) = result else { return Ok(()) };
+
+    let restore = (|| -> Result<()> {
+        if switched {
+            if running && service.running() {
+                service.stop().context("停止新版本失败")?;
+            }
+            std::fs::rename(&app, &staged).context("移出新版本失败")?;
+        }
+        if backed_up {
+            std::fs::rename(&old, &app).context("还原旧程序失败")?;
+        }
+        if running {
+            service.start().context("重新启动原版本失败")?;
+        }
+        Ok(())
+    })();
+    if let Err(recovery) = restore {
+        let saved = work.keep();
+        return Err(error.context(format!(
+            "恢复失败（{recovery:#}），已保留现场 {}，请检查 {}",
+            saved.display(),
+            app.display()
+        )));
     }
-    Ok(had_old.then_some(old))
+    if had_old {
+        Err(error.context("换包失败，已退回原来那份"))
+    } else {
+        Err(error.context("安装失败，已撤回新程序"))
+    }
 }
 
 #[cfg(test)]
@@ -824,6 +856,7 @@ impl<T: Daemon> Service for Adapter<T> {
             .procs
             .iter()
             .map(|p| self.0.effective_port(p))
+            .filter(|&port| port != 0)
             .collect()
     }
     fn install(&self, version: Option<&str>) -> Result<()> {
@@ -852,6 +885,12 @@ impl<T: Daemon> Service for Adapter<T> {
     }
     fn uninstall(&self) -> Result<()> {
         self.0.uninstall()
+    }
+    fn extras(&self) -> &'static [Extra] {
+        self.0.extras()
+    }
+    fn extra(&self, name: &str, args: &[String]) -> Result<()> {
+        self.0.extra(name, args)
     }
 }
 
@@ -928,13 +967,14 @@ mod tests {
     fn 换目录失败时旧版本会被放回来() {
         let dir = tempfile::tempdir().unwrap();
         let app = dir.path().join("app");
-        let work = dir.path().join("work");
+        let work = tempfile::tempdir_in(dir.path()).unwrap();
         std::fs::create_dir_all(&app).unwrap();
         std::fs::write(app.join("old"), b"v1").unwrap();
-        std::fs::create_dir_all(&work).unwrap();
+        let mut demo = spec(vec![one("demo", 0)]);
+        demo.home = dir.path().to_owned();
 
         // staging 不存在 —— 第二步的 rename 必然失败。
-        let err = swap_in(&app, &work.join("app"), &work).unwrap_err();
+        let err = activate(&Declared(demo), work, "2").unwrap_err();
         assert!(err.to_string().contains("退回"), "实际: {err}");
         assert_eq!(std::fs::read(app.join("old")).unwrap(), b"v1");
     }
@@ -944,16 +984,100 @@ mod tests {
         // 原地覆盖会把上个版本多出来的文件留下，表现为「升级了但老行为还在」。
         let dir = tempfile::tempdir().unwrap();
         let app = dir.path().join("app");
-        let work = dir.path().join("work");
-        let staging = work.join("app");
+        let work = tempfile::tempdir_in(dir.path()).unwrap();
+        let staging = work.path().join("app");
         std::fs::create_dir_all(&app).unwrap();
         std::fs::write(app.join("只有老版本有"), b"x").unwrap();
         std::fs::create_dir_all(&staging).unwrap();
         std::fs::write(staging.join("新文件"), b"y").unwrap();
 
-        swap_in(&app, &staging, &work).unwrap();
+        let mut demo = spec(vec![one("demo", 0)]);
+        demo.home = dir.path().to_owned();
+        activate(&Declared(demo), work, "2").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("version")).unwrap(),
+            "2\n"
+        );
         assert!(app.join("新文件").exists());
         assert!(!app.join("只有老版本有").exists());
+    }
+
+    #[test]
+    fn 写版本失败也要撤回新程序() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut demo = spec(vec![one("demo", 0)]);
+        demo.home = dir.path().to_owned();
+        let work = tempfile::tempdir_in(dir.path()).unwrap();
+        std::fs::create_dir(demo.version_file()).unwrap();
+        std::fs::create_dir(demo.app_dir()).unwrap();
+        std::fs::write(demo.app_dir().join("old"), "1").unwrap();
+        std::fs::create_dir(work.path().join("app")).unwrap();
+        let e = activate(&Declared(demo), work, "2").unwrap_err();
+        assert!(format!("{e:#}").contains("写版本记录失败"));
+        assert!(dir.path().join("app/old").exists());
+    }
+
+    #[test]
+    fn 启动失败会恢复旧程序并重新启动() {
+        struct Demo(DaemonSpec, std::cell::Cell<bool>);
+        impl Daemon for Demo {
+            fn spec(&self) -> &DaemonSpec {
+                &self.0
+            }
+            fn running(&self) -> bool {
+                self.1.get()
+            }
+            fn stop(&self) -> Result<()> {
+                self.1.set(false);
+                Ok(())
+            }
+            fn start(&self) -> Result<()> {
+                self.1.set(true);
+                if self.spec().app_dir().join("bad").exists() {
+                    bail!("新版本端口未监听");
+                }
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut demo = Demo(spec(vec![one("demo", 0)]), std::cell::Cell::new(true));
+        demo.0.home = dir.path().to_owned();
+        let app = demo.spec().app_dir();
+        std::fs::create_dir(&app).unwrap();
+        std::fs::write(app.join("old"), "old").unwrap();
+        std::fs::write(demo.spec().version_file(), "1").unwrap();
+        let work = tempfile::tempdir_in(dir.path()).unwrap();
+        std::fs::create_dir(work.path().join("app")).unwrap();
+        std::fs::write(work.path().join("app/bad"), "").unwrap();
+        let e = activate(&demo, work, "2").unwrap_err();
+        assert!(format!("{e:#}").contains("新版本端口未监听"));
+        assert!(demo.running() && app.join("old").exists());
+        assert_eq!(demo.spec().installed_version().as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn 恢复失败会保留备份路径() {
+        struct Demo(DaemonSpec, PathBuf);
+        impl Daemon for Demo {
+            fn spec(&self) -> &DaemonSpec {
+                &self.0
+            }
+            fn post_install(&self) -> Result<()> {
+                std::fs::create_dir(self.1.join("app"))?;
+                std::fs::write(self.1.join("app/busy"), "")?;
+                bail!("模拟收尾失败")
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir_in(dir.path()).unwrap();
+        let mut demo = Demo(spec(vec![one("demo", 0)]), work.path().to_owned());
+        demo.0.home = dir.path().to_owned();
+        std::fs::create_dir(demo.spec().app_dir()).unwrap();
+        std::fs::write(demo.spec().app_dir().join("old"), "1").unwrap();
+        std::fs::create_dir(work.path().join("app")).unwrap();
+        let e = activate(&demo, work, "2").unwrap_err();
+        assert!(e.to_string().contains(&demo.1.display().to_string()));
+        assert!(demo.1.join("app.old/old").exists());
     }
 
     #[test]

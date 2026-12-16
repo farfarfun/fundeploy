@@ -643,7 +643,7 @@ fn source_cmd(name: Option<String>, action: Option<SourceAction>) -> Result<()> 
         SourceAction::Reset => s.reset(),
         SourceAction::Add { name, url, label } => {
             source::store::add(s.name(), &name, &url, label.as_deref())?;
-            ui::ok(format!("已添加 {name} -> {url}"));
+            ui::ok(format!("已添加 {name} -> {}", source::display_url(&url)));
             ui::hint(format!("换过去: fundeploy source {} use {name}", s.name()));
             Ok(())
         }

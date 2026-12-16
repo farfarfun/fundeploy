@@ -12,10 +12,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 
-use super::{
-    force_free_port, uninstall_env_var, Extra, Service, ENV_KILL_PORT_YES, FORCE_GRACE,
-    START_TIMEOUT,
-};
+use super::{force_free_port, uninstall_env_var, Extra, Service, FORCE_GRACE, START_TIMEOUT};
 use crate::common::{cmd, npm::Npm, par, pip, pip::PipPkg, port, proc};
 use crate::service::spec::{Component, Pkg, ServiceSpec};
 use crate::ui;
@@ -54,10 +51,18 @@ fn installer(c: &Component) -> Result<Installer> {
 }
 
 impl Installer {
-    fn install(&self, version: Option<&str>) -> Result<()> {
+    fn install(&mut self, version: Option<&str>) -> Result<()> {
         match self {
             Installer::Pip(p) => p.install(version),
-            Installer::Npm { npm, pkg, .. } => npm.install_package(pkg, version),
+            Installer::Npm {
+                npm,
+                pkg,
+                installed,
+                ..
+            } => {
+                *installed = npm.install_and_check(pkg, version)?;
+                Ok(())
+            }
         }
     }
 
@@ -68,11 +73,10 @@ impl Installer {
         }
     }
 
-    /// 装完后重新查询最新版本（此时不能用装前缓存的 `installed`）。
-    fn fresh_version(&self) -> Option<String> {
+    fn version(&self) -> Option<String> {
         match self {
             Installer::Pip(p) => p.managed_version(),
-            Installer::Npm { npm, pkg, .. } => npm.installed_version(pkg),
+            Installer::Npm { installed, .. } => installed.clone(),
         }
     }
 
@@ -97,14 +101,6 @@ impl Installer {
             }
             Installer::Npm { npm, installed, .. } => (installed.clone(), npm.name()),
         }
-    }
-}
-
-/// 已安装版本。查不出来（没装、或者 npm 本身不可用）都是 None。
-fn installed_version(c: &Component) -> Option<String> {
-    match installer(c).ok()? {
-        Installer::Pip(p) => p.managed_version(),
-        Installer::Npm { installed, .. } => installed,
     }
 }
 
@@ -319,7 +315,6 @@ fn stop_lingering_procs(label: &str, port: u16, lingering: &[LingeringProc]) -> 
     }
 
     let mut targets = Vec::with_capacity(lingering.len());
-    let mut owned_desc = Vec::new();
     for p in lingering {
         if let Some(reason) = proc::protected(p.pid) {
             bail!(
@@ -328,7 +323,6 @@ fn stop_lingering_procs(label: &str, port: u16, lingering: &[LingeringProc]) -> 
             );
         }
         let consent = if p.owned {
-            owned_desc.push(format_pid(p.pid, &p.snap));
             None
         } else {
             Some(proc::StopTarget::confirm(
@@ -337,15 +331,6 @@ fn stop_lingering_procs(label: &str, port: u16, lingering: &[LingeringProc]) -> 
             )?)
         };
         targets.push((p, consent));
-    }
-
-    if !owned_desc.is_empty()
-        && !ui::confirm_default_yes(
-            &format!("强制停止 {label} 的残留进程 {} 吗", owned_desc.join("、")),
-            ENV_KILL_PORT_YES,
-        )
-    {
-        bail!("已取消，{label} 的残留进程仍在运行");
     }
 
     for (p, consent) in targets {
@@ -445,7 +430,8 @@ pub(super) fn stop_upstream_component(req: &UpstreamStop<'_>) -> Result<()> {
         lingering.push(LingeringProc {
             pid: *pid,
             snap: snap.clone(),
-            owned: true,
+            owned: reported_pids.contains(pid)
+                || proc::process_matches_tokens(*pid, req.match_tokens),
         });
     }
     for &pid in &reported_pids {
@@ -570,9 +556,111 @@ fn by_package(spec: &ServiceSpec) -> Vec<&Component> {
     out
 }
 
-fn versions(spec: &ServiceSpec) -> Vec<Option<String>> {
+fn prepare_packages(spec: &ServiceSpec) -> Result<Vec<(&Component, Installer)>> {
+    spec.validate()?;
     let pkgs = by_package(spec);
-    par::map(&pkgs, par::JOBS, |c| installed_version(c))
+    if pkgs.iter().any(|c| matches!(c.pkg, Pkg::Pip { .. })) {
+        pip::require_any_installer()?;
+    }
+    par::map(&pkgs, par::JOBS, |&c| Ok((c, installer(c)?)))
+        .into_iter()
+        .collect()
+}
+
+fn install_packages(
+    service: &(impl Upstream + ?Sized),
+    version: Option<&str>,
+    packages: &mut [(&Component, Installer)],
+) -> Result<Vec<Option<String>>> {
+    let spec = service.spec();
+    for (c, inst) in packages.iter_mut() {
+        let want = version.or(c.version.as_deref());
+        let what = package_label(spec, c);
+        ui::step(match want {
+            Some(v) => format!("安装 {what} {v}"),
+            None => format!("安装 {what}（最新版）"),
+        });
+        inst.install(want)
+            .with_context(|| format!("{} {} 安装失败", c.label, c.pkg.name()))?;
+        if let Some(w) = inst.shadow_warning() {
+            ui::warn(w);
+        }
+    }
+    service.post_install()?;
+    let after = par::map(packages, par::JOBS, |(_, inst)| inst.version());
+    ui::blank();
+    ui::heading("已安装版本");
+    for ((c, _), ver) in packages.iter().zip(&after) {
+        ui::kv(package_label(spec, c), ver.as_deref());
+    }
+    Ok(after)
+}
+
+pub(super) fn change_version(
+    service: &(impl Upstream + ?Sized),
+    version: Option<&str>,
+) -> Result<()> {
+    let spec = service.spec();
+    let mut packages = prepare_packages(spec)?;
+    let action = if version.is_some() {
+        "回退"
+    } else {
+        "升级"
+    };
+    // 回退前确认所有 npm 包都有目标版本，避免只换成一半。
+    if let Some(v) = version {
+        for (_, inst) in &packages {
+            if let Installer::Npm { npm, pkg, .. } = inst {
+                if npm.latest_version(&format!("{pkg}@{v}")).is_none() {
+                    bail!("npm 源上没有 {pkg}@{v}，已中止（没有改动任何安装）。");
+                }
+            }
+        }
+    }
+    let before = version
+        .is_none()
+        .then(|| par::map(&packages, par::JOBS, |(_, inst)| inst.version()));
+    let was_running = any_listening(spec);
+    if was_running {
+        ui::step(format!("{action}前服务在运行，先停服"));
+        service.stop()?;
+        ui::blank();
+    }
+
+    let after = install_packages(service, version, &mut packages).map_err(|e| {
+        if was_running {
+            e.context(format!(
+                "换包失败，而服务已经被停掉了——它现在是停的。\n\
+                 修好之后执行 `fundeploy service {} start` 把它拉起来。",
+                spec.name
+            ))
+        } else {
+            e
+        }
+    })?;
+    if let Some(before) = before {
+        ui::blank();
+        ui::heading("版本变化");
+        for (((c, _), old), new) in packages.iter().zip(before).zip(after) {
+            ui::info(format!(
+                "{}: {} -> {}",
+                package_label(spec, c),
+                old.as_deref().unwrap_or("未安装"),
+                new.as_deref().unwrap_or("未知")
+            ));
+        }
+    }
+    ui::blank();
+    if was_running {
+        ui::step(format!("{action}前服务在运行，重新启动"));
+        service.start()
+    } else {
+        let message = version.map_or_else(|| "升级完成".into(), |v| format!("已回退到 {v}"));
+        ui::ok(format!(
+            "{message}（{action}前服务没在运行，没有自动启动）。"
+        ));
+        Ok(())
+    }
 }
 
 /// 组件在版本清单里的抬头。
@@ -659,146 +747,23 @@ pub trait Upstream {
     }
 
     fn install_and_report(&self, version: Option<&str>) -> Result<Vec<Option<String>>> {
-        let spec = self.spec();
-        spec.validate()?;
-
-        if spec
-            .components
-            .iter()
-            .any(|c| matches!(c.pkg, Pkg::Pip { .. }))
-        {
-            pip::require_any_installer()?;
-        }
-
-        let pkgs = by_package(spec);
-        let mut installers = Vec::with_capacity(pkgs.len());
-        for c in &pkgs {
-            let want = version.or(c.version.as_deref());
-            let inst = installer(c)?;
-            let what = package_label(spec, c);
-            ui::step(match want {
-                Some(v) => format!("安装 {what} {v}"),
-                None => format!("安装 {what}（最新版）"),
-            });
-            inst.install(want)
-                .with_context(|| format!("{} {} 安装失败", c.label, c.pkg.name()))?;
-            if let Some(w) = inst.shadow_warning() {
-                ui::warn(w);
-            }
-            installers.push(inst);
-        }
-
-        self.post_install()?;
-
-        // 直接复用刚才挑出来的 installer 查装后版本，免得为 npm 包再跑一遍双工具探针。
-        let after: Vec<Option<String>> = par::map(&installers, par::JOBS, Installer::fresh_version);
-        ui::blank();
-        ui::heading("已安装版本");
-        for (c, ver) in pkgs.iter().zip(&after) {
-            ui::kv(package_label(spec, c), ver.as_deref());
-        }
-        Ok(after)
+        let mut packages = prepare_packages(self.spec())?;
+        install_packages(self, version, &mut packages)
     }
 
     fn upgrade(&self) -> Result<()> {
-        let spec = self.spec();
-        spec.validate()?;
-
-        let before = versions(spec);
-        let was_running = any_listening(spec);
-
-        if was_running {
-            ui::step("升级前服务在运行，先停服");
-            self.stop()?;
-            ui::blank();
-        }
-
-        // 停了服又没换成包，服务此刻是停的。不说清楚的话，操作者看到的是一条
-        // 安装报错，会以为「失败了所以什么都没变」，而实际上服务已经下线了。
-        let after = self.install_and_report(None).map_err(|e| {
-            if was_running {
-                e.context(format!(
-                    "换包失败，而服务已经被停掉了——它现在是停的。\n\
-                     修好之后执行 `fundeploy service {} start` 把它拉起来。",
-                    spec.name
-                ))
-            } else {
-                e
-            }
-        })?;
-
-        ui::blank();
-        ui::heading("版本变化");
-        for (i, c) in by_package(spec).into_iter().enumerate() {
-            ui::info(format!(
-                "{}: {} -> {}",
-                package_label(spec, c),
-                before[i].as_deref().unwrap_or("未安装"),
-                after[i].as_deref().unwrap_or("未知"),
-            ));
-        }
-
-        ui::blank();
-        if was_running {
-            ui::step("升级前服务在运行，重新启动");
-            self.start()
-        } else {
-            ui::ok("升级完成（升级前服务没在运行，没有自动启动）。");
-            Ok(())
-        }
+        change_version(self, None)
     }
 
     fn rollback(&self, version: &str) -> Result<()> {
-        let spec = self.spec();
-        spec.validate()?;
-
         let version = version.trim().trim_start_matches(['v', 'V']);
         if version.is_empty() {
             bail!(
                 "rollback 要给版本号，例如: fundeploy service {} rollback 1.1.109",
-                spec.name
+                self.spec().name
             );
         }
-
-        // 先确认源上真有这个版本再动手。装是逐个组件装的，第二个组件装不上而第一个
-        // 已经降级，会停在组件之间版本不一致的中间态上——那比没降级更难收拾。
-        for c in by_package(spec) {
-            if let Installer::Npm { npm, pkg: name, .. } = installer(c)? {
-                if npm.latest_version(&format!("{name}@{version}")).is_none() {
-                    bail!("npm 源上没有 {name}@{version}，已中止（没有改动任何安装）。",);
-                }
-            }
-        }
-
-        let was_running = any_listening(spec);
-        if was_running {
-            ui::step("回退前服务在运行，先停服");
-            self.stop()?;
-            ui::blank();
-        }
-
-        self.install(Some(version)).map_err(|e| {
-            if was_running {
-                e.context(format!(
-                    "换包失败，而服务已经被停掉了——它现在是停的。\n\
-                     修好之后执行 `fundeploy service {} start` 把它拉起来。",
-                    spec.name
-                ))
-            } else {
-                e
-            }
-        })?;
-
-        ui::blank();
-        if was_running {
-            ui::step("回退前服务在运行，重新启动");
-            self.start()
-        } else {
-            ui::ok(format!(
-                "已回退到 {version}（回退前服务没在运行，没有自动启动）。"
-            ));
-            Ok(())
-        }
+        change_version(self, Some(version))
     }
 
     fn start(&self) -> Result<()> {
@@ -1076,13 +1041,18 @@ pub trait Upstream {
         self.stop()?;
         ui::blank();
 
+        let mut failed = Vec::new();
         for c in by_package(spec).into_iter().rev() {
             ui::step(format!("卸载 {}", c.pkg.name()));
             match installer(c) {
-                Ok(i) if i.uninstall() => {}
+                Ok(i) if i.uninstall() => continue,
                 Ok(_) => ui::warn(format!("卸载 {} 失败", c.pkg.name())),
                 Err(e) => ui::warn(format!("卸载 {} 跳过: {e}", c.pkg.name())),
             }
+            failed.push(c.pkg.name());
+        }
+        if !failed.is_empty() {
+            bail!("以下包未能卸载：{}", failed.join("、"));
         }
 
         ui::ok("已卸载。各 CLI 自己的配置和日志没有动。");

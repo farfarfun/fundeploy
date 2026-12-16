@@ -144,14 +144,10 @@ sock.close()
     }
 
     let expected_local = format!("http://127.0.0.1:{port}/#token=test_token_123");
-    assert!(
-        start_stdout.contains(&expected_local),
-        "start 输出缺少本机链接:\n{start_stdout}"
-    );
-    assert!(
-        start_stdout.contains("局域网访问:") && start_stdout.contains("#token=test_token_123"),
-        "start 输出缺少局域网链接:\n{start_stdout}"
-    );
+    assert!(start_stdout.contains("局域网访问:"));
+    assert!(start_stdout.contains("#token=***"));
+    assert!(!start_stdout.contains("test_token_123"));
+    assert!(!start_stderr.contains("test_token_123"));
 
     let url_out = run(&["service", "funclash", "url"]);
     let url_stdout = String::from_utf8_lossy(&url_out.stdout);
@@ -184,7 +180,7 @@ sock.close()
         "status stdout:\n{status_stdout}"
     );
     assert!(
-        status_stdout.contains(&expected_local),
+        !status_stdout.contains("test_token_123") && status_stdout.contains("#token=***"),
         "status stdout:\n{status_stdout}"
     );
 
@@ -273,4 +269,27 @@ fn funclash_uses_macos_panel_preferences_and_points_to_desktop_logs() {
     let missing = run("url");
     assert!(missing.contains("远程面板」中复制链接"));
     assert!(!missing.contains("panel.log"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stopped_status_queries_panel_once_and_hides_token() {
+    let dir = tempdir().unwrap();
+    let bin = dir.path().join("fake-funclash");
+    write_executable(&bin, "#!/bin/sh\n[ \"$3\" = --panel-url ] || exit 1\necho call >> \"$HOME/calls\"\necho 'http://127.0.0.1:8818/#token=secret-value'\n");
+    let out = Command::new(env!("CARGO_BIN_EXE_fundeploy"))
+        .args(["service", "funclash", "status"])
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("PATH", dir.path())
+        .env("FUNCLASH_BIN", bin)
+        .env("FUNCLASH_PANEL_PORT", free_port().to_string())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("calls")).unwrap(),
+        "call\n"
+    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("secret-value"));
 }

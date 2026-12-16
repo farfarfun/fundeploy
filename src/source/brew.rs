@@ -135,6 +135,10 @@ pub fn install_env() -> Vec<EnvEdit> {
     exports(&m).into_iter().map(|(k, v)| (k, Some(v))).collect()
 }
 
+fn profile_url(url: &str) -> bool {
+    !super::sensitive_url(url) && !url.contains(['"', '\\', '$', '`', '\n', '\r'])
+}
+
 /// pip 源变了之后，把 brew 区块里那一行跟着改掉。
 ///
 /// 不同步的话，brew 装 Python 类配方时还在用上一个 pip 源——而人刚刚才明确换掉
@@ -150,7 +154,7 @@ pub fn sync_pip_index() {
         .filter(|l| !l.trim().starts_with(PIP_INDEX))
         .cloned()
         .collect();
-    if let Some(index) = super::pip::Pip.current() {
+    if let Some(index) = super::pip::Pip.current().filter(|url| profile_url(url)) {
         body.push(format!("{PIP_INDEX}\"{index}\""));
     }
     if body != old && marker.write(&path, &body).is_ok() {
@@ -297,6 +301,9 @@ impl Source for Brew {
     }
 
     fn apply(&self, m: &Mirror) -> Result<()> {
+        if !profile_url(&m.url) {
+            anyhow::bail!("不能把含凭据或 shell 特殊字符的地址写入 shell 配置");
+        }
         let mut body: Vec<String> = exports(m)
             .into_iter()
             .map(|(k, v)| format!("export {k}=\"{v}\""))
@@ -304,7 +311,7 @@ impl Source for Brew {
 
         // brew 装 Python 类配方时自己开一个隔离 venv，读不到 pip.conf，只认这个
         // 变量。跟着已经配好的 pip 源走，而不是另给一份可能对不上的值。
-        if let Some(index) = super::pip::Pip.current() {
+        if let Some(index) = super::pip::Pip.current().filter(|url| profile_url(url)) {
             body.push(format!("{PIP_INDEX}\"{index}\""));
         }
 

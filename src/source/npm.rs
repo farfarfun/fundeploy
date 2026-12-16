@@ -65,13 +65,13 @@ impl Source for Npm {
     }
 
     fn current(&self) -> Option<String> {
-        Ini::load(&self.file()).ok()?.get(None, "registry")
+        Ini::load(&self.file()).ok()?.get_last("registry")
     }
 
     fn apply(&self, m: &Mirror) -> Result<()> {
         let path = self.file();
         let mut ini = Ini::load(&path)?;
-        ini.set(None, "registry", &m.url);
+        ini.set_flat("registry", &m.url);
         ini.save(&path)
     }
 
@@ -79,7 +79,7 @@ impl Source for Npm {
         let path = self.file();
         let mut ini = Ini::load(&path)?;
         ini.unset(None, "registry");
-        if ini.is_trivial() && path.exists() {
+        if ini.is_trivial() && path.exists() && !path.is_symlink() {
             std::fs::remove_file(&path)?;
             ui::ok(format!("已删除 {}", path.display()));
             return Ok(());
@@ -115,6 +115,21 @@ mod tests {
             n.current().as_deref(),
             Some("https://registry.npmmirror.com/")
         );
+    }
+
+    #[test]
+    fn 重复的_registry_读取最后一项并在换源时合并() {
+        let (_d, _g) = 临时配置();
+        let n = Npm;
+        std::fs::write(
+            n.config_path(),
+            "registry=https://a/\nregistry=https://b/\n",
+        )
+        .unwrap();
+        assert_eq!(n.current().as_deref(), Some("https://b/"));
+        n.apply(&n.lookup("official").unwrap()).unwrap();
+        let text = std::fs::read_to_string(n.config_path()).unwrap();
+        assert_eq!(text, "registry=https://registry.npmjs.org/\n");
     }
 
     #[test]

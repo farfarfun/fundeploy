@@ -154,7 +154,7 @@ fn from_release(version: Option<&str>, exe: &Path) -> Result<()> {
         Some(u) => Some(download::get_text(u).context("拉取校验和清单 SHA256SUMS 失败")?),
         None => None,
     };
-    download::verify_hash(&got_sha, sums.as_deref(), &want)?;
+    download::verify_required(&got_sha, sums.as_deref(), &want)?;
     if !archive::looks_gzip(&pkg) {
         bail!("下下来的 {want} 不是 gzip，多半是中间有个什么东西回了一张错误页。");
     }
