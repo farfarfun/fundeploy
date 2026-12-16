@@ -57,7 +57,25 @@ fn is_zombie(pid: i32) -> bool {
     matches!(rest.trim_start().as_bytes().first(), Some(b'Z' | b'X'))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn is_zombie(pid: i32) -> bool {
+    // XNU 仅在第三个参数非零时查询已退出、等待父进程回收的 PID。
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: 传入匹配的结构体和长度，只在系统返回完整结构体后读取。
+    unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            1,
+            info.as_mut_ptr().cast(),
+            size,
+        ) == size
+            && info.assume_init().pbi_status == libc::SZOMB
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn is_zombie(pid: i32) -> bool {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
     let pid = Pid::from_u32(pid as u32);
@@ -548,8 +566,9 @@ mod tests {
         assert!(is_alive(pid));
 
         stop_pid(pid, Duration::from_secs(5), false).unwrap();
-        // 回收僵尸，否则 is_alive 仍然看得到它。
+        let alive_before_wait = is_alive(pid);
         let _ = child.wait();
+        assert!(!alive_before_wait, "待回收的进程应判定为已停止");
         assert!(!is_alive(pid));
     }
 
