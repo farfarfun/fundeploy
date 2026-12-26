@@ -3,9 +3,12 @@
 版本号以 `Cargo.toml` 里的 `version` 为准；发布由推同版本的 `v*` tag 触发（见
 `.github/workflows/release.yml`），因此「有 tag ＝ 已发布」。
 
-## 未发布
+## [0.3.43] - 2026-12-26
 
-- 新增 `fundeploy service hapi`，共享安装 Master 和 Runner，按角色交互配置和管理用户服务。支持为 Runner 单独设置 Codex 网关。
+### 新增
+
+- 新增 `fundeploy service hapi`。每台机器安装一次，Master 和 Runner 可以分别配置、启停和查看状态，也可以在同一台机器上运行。
+- 新增 `fundeploy service hapi config` 交互向导。支持为 Runner 单独设置 Codex 网关、密钥和默认模型，保留原有 CLI 配置。
 
 ## [0.3.42] - 2026-12-17
 
