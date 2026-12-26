@@ -31,6 +31,7 @@ pub mod daemon;
 pub mod frp;
 pub mod funclash;
 pub mod funmill;
+pub mod hapi;
 pub mod paperclip;
 pub mod registry;
 pub mod spec;

@@ -184,6 +184,7 @@ Python 包默认通过 `uv pip install` 安装和升级：已有 CLI 时复用�
 | `airflow` | Apache Airflow standalone（8815） |
 | `celery` | Celery worker / beat / flower（8816） |
 | `paperclip` | Paperclip 本机服务（8804） |
+| `hapi` | [HAPI](#hapi) 网页管理端 Master（默认 8819）和本机执行端 Runner |
 | `casdoor` | Casdoor SSO（8805），官方二进制 + SQLite |
 
 Casdoor 的 Caddy、登录方式和 OIDC 接入说明见 [docs/casdoor.md](docs/casdoor.md)。
@@ -267,6 +268,38 @@ Linux 以无界面模式启动，可用 `FUNCLASH_PANEL_PORT`（默认 `8818`）
 自动改用官方 npm 源。已有 managed install 继续走原安装路径，避免暗中切换；该模式
 可用 `PAPERCLIP_HTTPS_PROXY=http://127.0.0.1:7890` 加速官方源。npm 全局安装不保留
 managed payload，因此不支持 `rollback`。
+
+#### HAPI
+
+每台机器只安装一次。执行 `fundeploy service hapi` 进入菜单，选 `config` 后区分 Master 和 Runner。两种角色可以在同一用户下并行运行，独立配置和启停。
+
+```bash
+fundeploy service hapi install        # 通过 npm 安装原生程序，默认 0.37.3
+fundeploy service hapi config         # 按提示选择角色，输入参数
+fundeploy service hapi start          # 选择要启动的角色，并启用用户自启
+fundeploy service hapi status         # 查看两端状态
+```
+
+**已有管理端，添加一台机器**。在运行端装好 Codex 或 Claude Code（可用 `fundeploy ai codex install`、`fundeploy ai claude install`），用开发账号执行上面的安装命令，接着配置并启动 Runner。
+
+```bash
+fundeploy service hapi runner config
+fundeploy service hapi runner start
+```
+
+输入 Hub 地址、机器名、已有项目根目录和 Hub 访问令牌。沿用本机 CLI 时先完成工具登录。使用自定义 Codex 网关时，选择单独配置，填写 API 根地址（例如 `https://api.example.com/v1`）、API Key 和可选的默认模型。网关只对 Runner 生效。换地址需要重新输入对应凭据。打开网页，选新机器、原目录、简单模式和只读权限，发送「执行 pwd 并简要说明项目」，核对路径和模型回复。项目根目录仅限制浏览和会话启动范围。
+
+**新建管理端**。安装后配置并启动 Master。默认监听 `127.0.0.1:8819`，首次配置令牌留空会随机生成。远程访问请填写 HTTPS 域名，反向代理需转发 WebSocket 和 SSE。Runner 主动连接 Hub，无需开放入站端口。
+
+```bash
+fundeploy service hapi master config
+fundeploy service hapi master start
+fundeploy service hapi master token    # 仅在可信交互终端显示
+```
+
+修改配置后执行 `fundeploy service hapi runner restart` 或 `fundeploy service hapi master restart`。macOS 登录图形桌面后自启，Linux 使用 systemd 用户服务，无人登录时运行可启用 `loginctl enable-linger`。`stop` 关闭对应角色的自启，已分离的会话可能继续运行。`uninstall` 停止两端、移除共享程序，保留配置、凭据和会话。手工部署的进程不会被接管。
+
+自动化参数见 `master config --help` 和 `runner config --help`。通过环境变量 `HAPI_MASTER_TOKEN`、`HAPI_RUNNER_TOKEN`、`HAPI_RUNNER_CODEX_KEY` 分别提供管理端令牌、运行端令牌和网关密钥。凭据保存在当前用户的私有文件中。
 
 #### FRP
 
