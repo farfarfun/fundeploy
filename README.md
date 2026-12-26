@@ -276,7 +276,7 @@ managed payload，因此不支持 `rollback`。
 ```bash
 fundeploy service hapi install        # 通过 npm 安装原生程序，默认 0.37.3
 fundeploy service hapi config         # 按提示选择角色，输入参数
-fundeploy service hapi start          # 选择要启动的角色，并启用用户自启
+fundeploy service hapi start          # 选择角色并后台启动
 fundeploy service hapi status         # 查看两端状态
 ```
 
@@ -298,6 +298,8 @@ fundeploy service hapi master token    # 仅在可信交互终端显示
 ```
 
 修改配置后执行 `fundeploy service hapi runner restart` 或 `fundeploy service hapi master restart`。macOS 登录图形桌面后自启，Linux 使用 systemd 用户服务，无人登录时运行可启用 `loginctl enable-linger`。`stop` 关闭对应角色的自启，已分离的会话可能继续运行。`uninstall` 停止两端、移除共享程序，保留配置、凭据和会话。手工部署的进程不会被接管。
+
+Linux SSH 会话提示 `Failed to connect to bus: No medium found` 时，升级到 0.3.44 后用原账号运行 `fundeploy service hapi runner restart`，无需重新配置。fundeploy 会尝试连接当前用户的 systemd。没有可用的用户总线时，直接在后台启动并用 `status` 显示日志位置。此模式没有开机自启或崩溃重启，注销时也可能受服务器清理策略影响。恢复用户级 systemd 后再执行 `restart` 即可切回。已有自启链接时会保留原服务，防止重复启动。
 
 自动化参数见 `master config --help` 和 `runner config --help`。通过环境变量 `HAPI_MASTER_TOKEN`、`HAPI_RUNNER_TOKEN`、`HAPI_RUNNER_CODEX_KEY` 分别提供管理端令牌、运行端令牌和网关密钥。凭据保存在当前用户的私有文件中。
 

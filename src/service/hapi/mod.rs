@@ -115,8 +115,12 @@ impl Hapi {
         let mut active = Vec::new();
         for role in [Role::Master, Role::Runner] {
             let instance = Instance::new(role);
-            if instance.pid().is_some() {
-                ensure!(instance.unit().is_file(), "请先退出前台 {}", role.name());
+            if let Some(pid) = instance.pid() {
+                ensure!(
+                    instance.unit().is_file() || instance.detached(pid),
+                    "请先退出前台 {}",
+                    role.name()
+                );
                 active.push(instance);
             }
         }
@@ -241,14 +245,20 @@ impl Instance {
             base: home().join(role.name()),
         }
     }
+    fn install_dir(&self) -> &Path {
+        // 两个角色都固定在安装目录下的一级子目录中。
+        self.base.parent().expect("HAPI 角色必须有安装目录")
+    }
     fn binary(&self) -> PathBuf {
-        home().join("hapi")
+        self.install_dir().join("hapi")
     }
     fn pid(&self) -> Option<i32> {
         let file = self.base.join("process.pid");
         let pid = proc::read_pid_file(&file)?;
-        (pid > 0 && proc::is_alive(pid) && proc::managed_process(pid, &file, &home()) == Some(true))
-            .then_some(pid)
+        (pid > 0
+            && proc::is_alive(pid)
+            && proc::managed_process(pid, &file, self.install_dir()) == Some(true))
+        .then_some(pid)
     }
     fn dispatch(&self, args: &[String]) -> Result<()> {
         let mut actions = vec!["config", "start", "status", "restart", "stop", "run"];
@@ -356,6 +366,9 @@ impl Instance {
         ui::heading(format!("HAPI {role}"));
         if let Some(pid) = self.pid() {
             ui::info(format!("运行中，PID {pid}"));
+            if self.detached(pid) {
+                ui::hint("由 fundeploy 后台运行，未设置开机自启。");
+            }
         } else {
             ui::info("未检测到本机进程");
         }

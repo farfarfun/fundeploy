@@ -250,3 +250,139 @@ chmod +x "$dir/hapi""#,
     assert!(!root.join("hapi").exists());
     assert!(root.join("master/state/settings.json").is_file());
 }
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    const UNIT: &str = ".config/systemd/user/fundeploy-hapi-runner.service";
+    const LEGACY: &str = "[Unit]
+Description=fundeploy HAPI runner
+[Service]
+ExecStart=%h/.farfarfun/hapi/runner/run.sh
+Restart=always
+RestartSec=10
+KillMode=process
+UMask=0077
+[Install]
+WantedBy=default.target
+";
+
+    fn setup(home: &Path) {
+        check(
+            hapi(
+                home,
+                &[
+                    "runner",
+                    "config",
+                    "--name",
+                    "test-linux",
+                    "--root",
+                    "~",
+                    "--hub",
+                    "https://example.com",
+                ],
+            )
+            .env("HAPI_RUNNER_TOKEN", TOKEN),
+            true,
+        );
+        let unit = home.join(UNIT);
+        fs::create_dir_all(unit.parent().unwrap()).unwrap();
+        fs::write(unit, LEGACY).unwrap();
+        executable(
+            &home.join("systemctl"),
+            r#"
+echo "$*" >> "$HOME/ctl.log"
+echo 'Failed to connect to bus: No medium found' >&2
+exit 1"#,
+        );
+        executable(
+            &home.join(".farfarfun/hapi/hapi"),
+            r#"
+test "$1" = runner && test "$2" = start-sync
+printf '{"pid":%s,"startedWithMachineId":"test-linux"}' "$$" > "$HAPI_HOME/runner.state.json"
+echo started
+exec sleep 60"#,
+        );
+    }
+
+    #[test]
+    fn restart_after_043_no_medium_then_start_status_restart_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        setup(home);
+        let base = home.join(".farfarfun/hapi/runner");
+        let pid = || fs::read_to_string(base.join("detached.pid")).unwrap();
+        let runner = |action: &str| check(&mut hapi(home, &["runner", action]), true);
+        assert!(runner("restart").contains("没有开机自启"));
+        assert!(!home.join(UNIT).exists());
+        let first = pid();
+        assert!(runner("status").contains("service.log"));
+        runner("start");
+        assert_eq!(pid(), first);
+        runner("restart");
+        assert_ne!(pid(), first);
+        runner("stop");
+        assert!(!base.join("detached.pid").exists());
+        assert!(!base.join("process.pid").exists());
+        assert_eq!(
+            fs::metadata(base.join("service.log"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        runner("start");
+        runner("stop");
+        assert!(fs::read_to_string(home.join("ctl.log"))
+            .unwrap()
+            .lines()
+            .all(|s| s.starts_with("--user show ")));
+    }
+
+    #[test]
+    fn bus_outage_does_not_replace_enabled_units_or_user_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        setup(home);
+        let unit = home.join(UNIT);
+        let link = unit
+            .with_file_name("default.target.wants")
+            .join(unit.file_name().unwrap());
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(&unit, &link).unwrap();
+        for action in ["start", "restart", "stop"] {
+            check(&mut hapi(home, &["runner", action]), false);
+            assert_eq!(fs::read_to_string(&unit).unwrap(), LEGACY);
+            assert!(link.is_symlink());
+        }
+        fs::remove_file(link).unwrap();
+        fs::write(&unit, "# custom").unwrap();
+        check(&mut hapi(home, &["runner", "restart"]), false);
+        assert_eq!(fs::read_to_string(&unit).unwrap(), "# custom");
+        assert!(!home.join(".farfarfun/hapi/runner/detached.pid").exists());
+    }
+
+    #[test]
+    fn reachable_manager_does_not_mask_a_real_unit_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        setup(home);
+        executable(
+            &home.join("systemctl"),
+            r#"
+echo "$*" >> "$HOME/ctl.log"
+if [ "$2" = enable ]; then echo "bad unit" >&2; exit 1; fi"#,
+        );
+        assert!(check(&mut hapi(home, &["runner", "start"]), false).contains("bad unit"));
+        assert!(home.join(UNIT).is_file());
+        assert!(!home.join(".farfarfun/hapi/runner/detached.pid").exists());
+        check(&mut hapi(home, &["runner", "stop"]), true);
+        assert!(!home.join(UNIT).exists());
+        let log = fs::read_to_string(home.join("ctl.log")).unwrap();
+        assert!(log.contains("--user daemon-reload"));
+        assert!(log.contains("--user disable --now fundeploy-hapi-runner.service"));
+    }
+}
