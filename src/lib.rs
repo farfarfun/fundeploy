@@ -30,6 +30,7 @@ pub mod common;
 pub mod dev;
 #[cfg(unix)]
 pub mod doctor;
+mod harmony;
 pub mod monitor;
 #[cfg(unix)]
 pub mod port_kill;

@@ -33,6 +33,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// 鸿蒙手机软件安装
+    #[command(subcommand)]
+    Harmony(crate::harmony::Action),
     /// 本机资源面板（CPU、内存、磁盘、GPU）
     Monitor(crate::monitor::Options),
     /// 服务管理
@@ -491,6 +494,7 @@ fn dispatch() -> Result<()> {
     // 码漏进管道。
     ui::init_theme();
     match Cli::parse().command {
+        Some(Command::Harmony(action)) => action.run(),
         Some(Command::Monitor(options)) => options.run(),
         Some(Command::List) => {
             list_all();

@@ -3,7 +3,7 @@
 一条命令管本机的开发环境、常驻服务、工具和镜像源。
 
 单个静态二进制，不依赖 Python、Node 或任何运行时，装上就能跑。支持 macOS 与 Linux 的
-x86_64 / arm64。Windows x64 提供本机资源面板。
+x86_64 / arm64。Windows x64 支持本机资源面板和鸿蒙手机安装。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/farfarfun/fundeploy/HEAD/install.sh | sh
@@ -80,7 +80,7 @@ apt 这条路没有 Gitee 备份：deb 树是 Actions 部署到 GitHub Pages 的
 [Releases](https://github.com/farfarfun/fundeploy/releases) 里 macOS 和 Linux 每个平台一个 `fundeploy-<target>.tar.gz`，
 解开把 `fundeploy` 丢进 PATH 即可。同目录下的 `SHA256SUMS` 可以校验。
 
-Windows x64 的面板打包为 `fundeploy-x86_64-pc-windows-msvc.zip`。解压后在 PowerShell 运行 `.\fundeploy.exe monitor`。
+Windows x64 的程序打包为 `fundeploy-x86_64-pc-windows-msvc.zip`。解压后在 PowerShell 运行 `.\fundeploy.exe monitor`。
 
 ### cargo
 
@@ -137,6 +137,19 @@ fundeploy about    # 这是什么、谁做的
 输出按「一张卡片说完一件事」排：框宽跟着终端走，窄终端下长路径中间省略而不是把框
 撑破；`NO_COLOR=1` 或输出被重定向时自动退回无框的纯文本，不往日志里塞框线和色码。
 等端口监听这种最长半分钟的干等会转一个 spinner（进度画在 stderr，不混进重定向的结果）。
+
+### 鸿蒙手机软件安装 `fundeploy harmony install`
+
+将 HarmonyOS SDK 的 `toolchains` 目录加入 PATH，手机开启 USB 调试并授权。用 `hdc list targets` 确认只连接了一台目标设备。下载需要 [funget](https://github.com/farfarfun/funget)，安装本地文件只需 hdc。
+
+```bash
+fundeploy harmony install funclash
+fundeploy harmony install https://example.com/app.hap
+fundeploy harmony install "./my app.hap"
+```
+
+`funclash` 调用支持 `download --github` 的 funget，下载 GitHub 最新正式版的已签名 HAP，按附件 SHA-256 校验。自定义地址请使用可信来源。下载文件在命令结束时清理。
+安装使用 `hdc install -r` 覆盖更新，保留原签名。手机可能拒绝仅供应用市场分发的包，此时需要上游提供允许该设备调试安装的签名包。
 
 ### 本机资源面板 `fundeploy monitor`
 

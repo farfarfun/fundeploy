@@ -23,10 +23,11 @@ use crate::Extra;
 /// 和 clap 的 `Command` 是两份定义，天然会漂移——`upgrade` 和 `list` 就这么漏过
 /// 一阵子：菜单里没有，`--help` 里有。所以提成常量，由
 /// [`super::tests::菜单和命令两边都不许漏`] 双向钉住。
-pub(super) const MENU: [&str; 12] = [
+pub(super) const MENU: [&str; 13] = [
     "service    服务（装、起、停、查）",
     "tool       工具（装、升、卸、查）",
     "source     换源（pip、npm、brew、cargo、go）",
+    "harmony    鸿蒙手机软件安装",
     "monitor    本机资源面板（CPU、内存、磁盘、GPU）",
     "port-kill  腾端口（查出谁占着，停掉它）",
     "doctor     诊断（GitHub 连不上）",
@@ -354,6 +355,15 @@ pub(super) fn no_args() -> Result<()> {
 
 fn run_domain(domain: &str) -> Result<()> {
     match domain {
+        "harmony" => {
+            let source = match pick_action(&[("funclash", "安装最新版"), ("hap", "自定义安装包")])?
+                .as_str()
+            {
+                "funclash" => "funclash".to_owned(),
+                _ => ui::input("HAP 下载地址或本地路径", "")?,
+            };
+            crate::harmony::install(source.trim())
+        }
         "monitor" => crate::monitor::Options::default().run(),
         "service" => {
             let all = service::registry::all_with_ports();
