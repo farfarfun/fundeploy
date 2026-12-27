@@ -148,7 +148,7 @@ fundeploy harmony install https://example.com/app.hap
 fundeploy harmony install "./my app.hap"
 ```
 
-`funclash` 调用支持 `download --github` 的 funget，下载 GitHub 最新正式版的已签名 HAP，按附件 SHA-256 校验。自定义地址请使用可信来源。下载文件在命令结束时清理。
+`funclash` 调用funget 1.5.0 或更高版本的 `download --github`，下载 GitHub 最新正式版的已签名 HAP，按附件 SHA-256 校验。自定义地址请使用可信来源。下载文件在命令结束时清理。
 安装使用 `hdc install -r` 覆盖更新，保留原签名。手机可能拒绝仅供应用市场分发的包，此时需要上游提供允许该设备调试安装的签名包。
 
 ### 本机资源面板 `fundeploy monitor`

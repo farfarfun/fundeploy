@@ -3,6 +3,10 @@
 版本号以 `Cargo.toml` 里的 `version` 为准；发布由推同版本的 `v*` tag 触发（见
 `.github/workflows/release.yml`），因此「有 tag ＝ 已发布」。
 
+## [0.3.45] - 2026-12-27
+
+- 新增 `fundeploy harmony install`，通过 hdc 安装或更新鸿蒙手机上的 FunClash 和自定义 HAP。支持网址和本地路径，自动下载最新版 FunClash 需要 funget 1.5.0 或更高版本。
+
 ## [0.3.44] - 2026-12-26
 
 - 修复 HAPI Master 和 Runner 在 Linux SSH 会话中找不到用户级 systemd 时无法启动或重启的问题。优先补齐当前用户的运行目录，用户总线不可用时支持直接后台运行。
