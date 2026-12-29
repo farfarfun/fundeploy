@@ -3,9 +3,10 @@
 版本号以 `Cargo.toml` 里的 `version` 为准；发布由推同版本的 `v*` tag 触发（见
 `.github/workflows/release.yml`），因此「有 tag ＝ 已发布」。
 
-## [0.3.46] - 未发布
+## [0.3.46] - 2026-12-30
 
 - 所有服务新增统一的 `config` 入口。向导先列出配置文件完整路径、当前值、默认值和未设置项，对口令、令牌和连接串打码。用 `config --show` 只查看配置。
+- Linux x86_64 新增 `fundeploy service funfleet`，支持分别配置和管理 Hub 与 Codex Runner。Hub 默认只监听 `127.0.0.1:8820`，Runner 可单独指定授权仓库和 Codex 网关。
 - Linux 上的 New API、FRP 客户端和服务端新增 `enable`、`disable` 管理开机自启。可选用户级 `--user` 或系统级 `--system`，加 `--now` 同步启停。`status` 显示自启方式，启用前检查已有单元，升级保留自启设置，卸载清理对应单元。
 - 合并 FRP 入口，先选客户端或服务端，再配置和管理进程。保留 `frpc`、`frps` 旧命令和已有配置，新配置的默认端口改为 `8700`。客户端支持交互增删改 TCP 映射和设置首次连接失败后的重试行为。
 - 修复 code-server 的 IPv6 监听地址格式，保留 FunClash 的端口环境变量优先级，并在命令执行失败时隐藏密码参数。
