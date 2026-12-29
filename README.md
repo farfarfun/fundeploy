@@ -172,7 +172,7 @@ fundeploy service funread status
 每个服务都支持 `config`、`install`、`upgrade`、`rollback <版本>`、`start`、`run`（前台）、
 `stop`、`restart`、`status`、`uninstall`。
 
-运行 `fundeploy service <服务> config`，先查看配置文件完整路径、已保存的值、默认值和未设置项，再按提示修改。敏感项只显示是否已设置，回车保留原值。FRP 和 HAPI 可以先选择角色。只查看时加 `--show`，不会创建或修改配置。
+运行 `fundeploy service <服务> config`，先查看配置文件完整路径、已保存的值、默认值和未设置项，再按提示修改。敏感项只显示是否已设置，回车保留原值。FRP、HAPI 和 FunFleet 可以先选择角色。只查看时加 `--show`，不会创建或修改配置。
 
 ```bash
 fundeploy service frp config --show              # 查看客户端和服务端
@@ -183,7 +183,7 @@ fundeploy service code-server config --set CODE_SERVER_PORT=8903
 fundeploy service funmill config --from-env FUNMILL_API_KEY
 ```
 
-FRP 和 HAPI 保留各自的参数。其他服务用 `--set KEY=VALUE` 指定普通字段，密码、令牌和数据库连接串请在终端隐藏输入，或用 `--from-env KEY` 从同名环境变量读取。可重复指定多个字段。保存前会检查输入，已有配置中未修改的字段会保留。建议更换监听端口前先停止运行中的服务，保存后再启动。
+FRP、HAPI 和 FunFleet 使用各自的参数。其他服务用 `--set KEY=VALUE` 指定普通字段，密码、令牌和数据库连接串请在终端隐藏输入，或用 `--from-env KEY` 从同名环境变量读取。可重复指定多个字段。保存前会检查输入，已有配置中未修改的字段会保留。建议更换监听端口前先停止运行中的服务，保存后再启动。
 
 - Casdoor、Funmill、New API、Sub2API、Funread、Courseware 和 Paperclip 使用各自的配置文件。Casdoor 需要先安装，Paperclip 首次配置会打开上游 `onboard` 向导。
 - 只通过启动参数或环境变量配置的服务把设置保存在 `~/.farfarfun/fundeploy/services/<服务>.ini`，显式环境变量优先。向导会单独标出识别到的环境变量及相关上游文件。只读项由上游管理。
@@ -214,6 +214,7 @@ Python 包默认通过 `uv pip install` 安装和升级：已有 CLI 时复用�
 | `celery` | Celery worker / beat / flower（8816） |
 | `paperclip` | Paperclip 本机服务（8804） |
 | `hapi` | [HAPI](#hapi) 网页管理端 Master（默认 8819）和本机执行端 Runner |
+| `funfleet` | [FunFleet](#funfleet) 个人版 Hub 与 Web（默认 8820），独立 Codex Runner |
 | `casdoor` | Casdoor SSO（8805），官方二进制 + SQLite |
 
 Casdoor 的 Caddy、登录方式和 OIDC 接入说明见 [docs/casdoor.md](docs/casdoor.md)。
@@ -330,6 +331,56 @@ fundeploy service hapi master token    # 仅在可信交互终端显示
 Linux SSH 会话提示 `Failed to connect to bus: No medium found` 时，升级到 0.3.44 后用原账号运行 `fundeploy service hapi runner restart`，无需重新配置。fundeploy 会尝试连接当前用户的 systemd。没有可用的用户总线时，直接在后台启动并用 `status` 显示日志位置。此模式没有开机自启或崩溃重启，注销时也可能受服务器清理策略影响。恢复用户级 systemd 后再执行 `restart` 即可切回。已有自启链接时会保留原服务，防止重复启动。
 
 自动化参数见 `master config --help` 和 `runner config --help`。通过环境变量 `HAPI_MASTER_TOKEN`、`HAPI_RUNNER_TOKEN`、`HAPI_RUNNER_CODEX_KEY` 分别提供管理端令牌、运行端令牌和网关密钥。凭据保存在当前用户的私有文件中。
+
+#### FunFleet
+
+支持 Linux x86_64。每台机器安装一次，从 [FunFleet 正式版](https://github.com/farfarfun/funfleet/releases/tag/v0.1.0) 下载轻量包并核对 SHA-256。安装包含 Hub、Web 和 CLI，无需 Docker。使用前可用 `fundeploy service` 确认列表里有 `funfleet`。
+
+```bash
+fundeploy service funfleet install --version 0.1.0
+fundeploy service funfleet config       # 选择 Hub 或 Runner
+fundeploy service funfleet config --show  # 只读预览，隐藏凭据
+fundeploy service funfleet hub start
+fundeploy service funfleet hub token    # 仅在可信交互终端查看网页登录令牌
+fundeploy service funfleet status
+```
+
+**Hub** 默认只监听 `127.0.0.1:8820`，用浏览器打开 <http://127.0.0.1:8820>。首次安装生成所有者和 `local` 机器的独立令牌。向导可调整端口、建议访问地址、所有者令牌及机器登记。`master` 是 `hub` 的别名。跨机器访问请配置同源 HTTPS 反向代理、来源限制和 SSE 透传，填写真实的 HTTPS 根地址。修改建议地址不会启用公网监听。单用户版本禁止多人共用所有者令牌。
+
+```bash
+fundeploy service funfleet hub config --port 8820
+fundeploy service funfleet hub config --runner build
+fundeploy service funfleet hub token build
+fundeploy service funfleet hub restart
+```
+
+**Runner** 在可信执行机安装 Git 和 Codex CLI，完成本机 Codex 登录，或在向导中设置专用网关。先在 Hub 登记机器，远程 Runner 只接收该机器令牌。同机使用默认 `local` 与匹配的回环地址时可沿用自动生成的机器令牌。仓库须是已存在的 Git 根目录。更换 Hub、机器或网关时需要重新核对相应凭据。
+
+每台 Runner 授权一个仓库，Hub 按机器名派发到 `default` 工作区。更换仓库前先处理排队和运行中的任务并停止 Runner。新项目建议登记新机器名，避免旧任务在新目录执行。
+
+```bash
+fundeploy service funfleet runner config
+fundeploy service funfleet runner start
+fundeploy service funfleet runner status
+fundeploy service funfleet runner stop
+```
+
+无交互配置可用 `config hub` 和 `config runner`。例如，在同一台机器用已登录的 Codex 执行以下命令。将示例目录换成已授权的绝对路径。
+
+```bash
+fundeploy service funfleet config runner --hub http://127.0.0.1:8820 --name local --root /srv/git/project --parallel 1 --native
+fundeploy service funfleet runner restart
+```
+
+| 角色 | 配置方式 |
+| --- | --- |
+| Hub | `--port` 持久设置端口，`FUNFLEET_PORT` 可临时覆盖。用 `--url` 建议连接地址，`--runner NAME` 增改机器，`--remove-runner NAME` 移除机器，至少保留一台。仅 `--owner-from-env` 读取 `FUNFLEET_TOKEN` |
+| Runner | `--hub`、`--name` 和 `--root` 选择 Hub、机器和授权仓库。`--parallel` 为 1 到 4，`--ca-cert` 指定 Hub 私有 CA，`--app-server` 选择只读 app-server。默认使用 Codex exec |
+| Codex | `--gateway` 和 `--model` 使用 Runner 独立配置，`--native` 恢复本机登录。用私有环境注入 `FUNFLEET_RUNNER_TOKEN` 和 `FUNFLEET_RUNNER_CODEX_KEY`，不要把密钥放进命令行。机器令牌也可在 Hub 的 `--runner NAME` 操作中注入 |
+
+不指定角色时，`start`、`stop`、`restart` 和 `run` 管理 Hub，`status` 展示两端。改端口前先停本机 Runner，重启 Hub 后用 `runner config --hub http://127.0.0.1:新端口` 更新地址，再启动 Runner。当前由 FunDeploy 启动用户进程，无开机自启。Hub 的 `--writes` 默认关闭。轻量包没有写入镜像，托管 Runner 只读，另行配置写入的限制见 [FunFleet 安装与恢复](https://github.com/farfarfun/funfleet-dev/blob/master/docs/project/project-governance/008-release.md)。
+
+安装根目录为 `~/.farfarfun/funfleet`，配置为 `hub.json` 和 `runner.json`，仅当前用户可读写。日志在 `log/`，数据库在 `data/`。升级或回退前先等任务结束，依次停止 Runner 和 Hub，做 SQLite 一致性备份并单独保管凭据，再执行 `upgrade` 或 `rollback 版本号`。程序回退不会回退数据库。`uninstall` 停止两端并移除程序，保留配置、数据库和日志。
 
 #### FRP
 

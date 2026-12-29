@@ -70,6 +70,9 @@ const SERVICES: &[(&str, ServiceCtor)] = &[
     ("celery", || venv::boxed(Celery::from_env())),
     ("paperclip", || Box::new(Paperclip::from_env())),
     ("hapi", || Box::new(super::hapi::Hapi)),
+    ("funfleet", || {
+        daemon_family::boxed(super::funfleet::Funfleet::new())
+    }),
 ];
 
 pub fn all() -> Vec<Box<dyn Service>> {
