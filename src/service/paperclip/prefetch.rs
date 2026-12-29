@@ -238,17 +238,15 @@ pub(super) fn cache_state_of(size: u64, cache: &Path, download: u64) -> String {
     )
 }
 
-/// prefetch 的参数：通道和要不要丢后台。顺序不限，都可以省。
-pub(super) fn prefetch_args(args: &[&str], default: Channel) -> Result<(Channel, bool)> {
-    let mut ch = None;
+fn prefetch_args(args: &[&str]) -> Result<bool> {
     let mut background = false;
     for a in args {
         match *a {
             "--background" | "-b" => background = true,
-            other => ch = Some(Channel::parse(other)?),
+            other => require_stable(other)?,
         }
     }
-    Ok((ch.unwrap_or(default), background))
+    Ok(background)
 }
 
 /// 从 lockfile 里挑出来的预热清单。
@@ -546,7 +544,7 @@ impl Paperclip {
     /// 绝对值仍然不写死（依赖树一直在长）：落盘量按本机当前 payload 现量，下载量按
     /// [`TARBALL_RATIO`] 折算。而真正决定这次要等多久的不是总量，是缓存热不热，所以
     /// 还要去量一眼 `_cacache`——那是这条提示里唯一能让人当场做点什么的数字。
-    pub(super) fn print_network_hint(&self, ch: Channel) {
+    pub(super) fn print_network_hint(&self) {
         if !self.network_hint {
             return;
         }
@@ -573,13 +571,9 @@ impl Paperclip {
         ui::hint(
             "下载量的七成是各家 agent CLI 的二进制（codex / claude-agent-sdk / copilot / \
              opencode，而且每个都有两份：上游的版本范围对不上，同一个工具的两个版本并存），\
-             升级时它们大多不变——缓存热了之后 canary 日更通常只下一两百 MiB。所以别清 \
-             ~/.npm/_cacache。",
+             升级时它们大多不变，建议保留 ~/.npm/_cacache。",
         );
-        ui::hint(format!(
-            "想先把下载跑完再装: fundeploy service paperclip prefetch {} --background",
-            ch.name()
-        ));
+        ui::hint("想先把下载跑完再装: fundeploy service paperclip prefetch --background");
         if self.proxy.is_none() {
             ui::hint(
                 "当前 managed install 固定从 npmjs.org 下载；新安装默认走 npm 镜像。\
@@ -608,11 +602,11 @@ impl Paperclip {
     /// （冷缓存实测约 1 GiB）。下载这件事可以提前、可以挪后台、断了重来也只是重下没
     /// 命中的那几个；install 那条命令却必须一口气跑完，中间断了就是整棵树重拼。
     pub(super) fn prefetch(&self, args: &[&str]) -> Result<()> {
-        let (ch, background) = prefetch_args(args, self.channel.unwrap_or(Channel::Canary))?;
+        let background = prefetch_args(args)?;
         if background {
-            return self.prefetch_background(ch);
+            return self.prefetch_background();
         }
-        let r = self.prefetch_now(ch);
+        let r = self.prefetch_now();
         // 收掉自己那份 PID 文件，成败都收：PID 会被系统回收，留着它会让下一次
         // `--background` 把一个毫不相干的新进程当成「还有预热在跑」而拒绝开工。
         let pid_file = self.run_dir.join("prefetch.pid");
@@ -622,14 +616,14 @@ impl Paperclip {
         r
     }
 
-    fn prefetch_now(&self, ch: Channel) -> Result<()> {
+    fn prefetch_now(&self) -> Result<()> {
         let (npm, node_env) = self.npm_command()?;
         let registry = self.prefetch_registry();
         let npmrc = Npmrc::write(&registry);
         let mut env = self.npm_env(npmrc.as_ref());
         env.extend(node_env);
 
-        let version = self.prefetch_target(&npm, ch, &env, &registry)?;
+        let version = self.prefetch_target(&npm, &env, &registry)?;
         let lock = self.resolve_tree(&npm, &version, &env, &registry)?;
         let picked = prefetch_specs(&lock, &NpmPlatform::current(), &registry);
         if !picked.foreign.is_empty() {
@@ -748,35 +742,28 @@ impl Paperclip {
         Ok(())
     }
 
-    /// 通道当前指向的版本。
-    fn prefetch_target(
-        &self,
-        npm: &str,
-        ch: Channel,
-        env: &[EnvEdit],
-        registry: &str,
-    ) -> Result<String> {
+    /// 最新正式版。
+    fn prefetch_target(&self, npm: &str, env: &[EnvEdit], registry: &str) -> Result<String> {
         // 已安装时先问当前安装源：`update_check` 给的 target，就是 upgrade 要去装的版本。
-        if let Some(c) = self.update_check(ch) {
+        if let Some(c) = self.update_check() {
             let v = if c.target.is_empty() {
                 c.current
             } else {
                 c.target
             };
             if !v.is_empty() {
-                ui::step(format!("{} 通道指向 {v}（官方 update --check）", ch.name()));
+                ui::step(format!("预热正式版 {v}"));
                 return Ok(v);
             }
         }
         // 问不出来（还没装 CLI，或者离线）就退回同一源的 dist-tag。猜错的代价有限：差的那几个
         // 是 @paperclipai/* 自己那十来个包，大头（各家 agent CLI 的二进制）相邻两版用
         // 的是同一份，照样命中。
-        let spec = format!("paperclipai@{}", ch.dist_tag());
         let out = cmd::try_run_with(
             [
                 npm,
                 "view",
-                &spec,
+                LATEST,
                 "version",
                 "--registry",
                 registry,
@@ -786,22 +773,17 @@ impl Paperclip {
         )?;
         if !out.success() {
             bail!(
-                "问不出 {} 通道的版本（paperclipai 没装，npm view 也失败了）:\n{}",
-                ch.name(),
+                "查询正式版失败（npm view 也失败了）:\n{}",
                 last_lines(&out.stderr, 3)
             );
         }
         let v = npm_view_version(&out.stdout).ok_or_else(|| {
             anyhow!(
-                "认不出 npm view {spec} version 的输出: {}",
+                "认不出 npm view {LATEST} version 的输出: {}",
                 out.stdout.trim()
             )
         })?;
-        ui::step(format!(
-            "{} 通道指向 {v}（npm 的 {} dist-tag；paperclipai 还没装，问不到官方那边）",
-            ch.name(),
-            ch.dist_tag()
-        ));
+        ui::step(format!("预热正式版 {v}（npm latest）"));
         Ok(v)
     }
 
@@ -878,7 +860,7 @@ impl Paperclip {
     ///
     /// 预热天然适合后台：它只往 npm 的缓存里写，不碰 payload、不碰服务、不改任何
     /// 配置，断了重来也只是重下没命中的那几个。
-    fn prefetch_background(&self, ch: Channel) -> Result<()> {
+    fn prefetch_background(&self) -> Result<()> {
         let exe = std::env::current_exe().context("取不到 fundeploy 自己的路径")?;
         let log = self.run_dir.join("prefetch.log");
         let pid_file = self.run_dir.join("prefetch.pid");
@@ -897,14 +879,10 @@ impl Paperclip {
             "service".to_string(),
             "paperclip".to_string(),
             "prefetch".to_string(),
-            ch.name().to_string(),
         ];
         let pid = proc::spawn_detached(&argv, &env::home(), &self.cli_env(&self.config()), &log)?;
         proc::write_pid_file(&pid_file, pid)?;
-        ui::ok(format!(
-            "{} 通道的预热已在后台开始（PID {pid}）。",
-            ch.name()
-        ));
+        ui::ok(format!("预热已在后台开始（PID {pid}）。"));
         ui::hint(format!("看进度: tail -f {}", log.display()));
         ui::hint(format!("要停掉: kill {pid}"));
         Ok(())
@@ -930,11 +908,11 @@ mod tests {
     fn 暂存目录不会和正式_payload_认错() {
         let store = tempfile::tempdir().unwrap();
         // 正式 payload（装完 rename 出来的）和那份临时 npmrc 都不该被当成暂存目录。
-        std::fs::create_dir(store.path().join("2026.1011.0-canary.7")).unwrap();
+        std::fs::create_dir(store.path().join("2026.1011.0-rc.7")).unwrap();
         std::fs::write(store.path().join(".npmrc-123-456"), "x").unwrap();
         assert_eq!(staging_dir(store.path()), None);
 
-        let s = store.path().join(".2026.1012.0-canary.1.tmp-123-456");
+        let s = store.path().join(".2026.1012.0-rc.1.tmp-123-456");
         std::fs::create_dir(&s).unwrap();
         assert_eq!(staging_dir(store.path()), Some(s));
     }
@@ -954,8 +932,8 @@ mod tests {
     #[test]
     fn 暂存目录名里认得出版本号() {
         assert_eq!(
-            staging_version(".2026.1011.0-canary.7.tmp-98765-1760000000000"),
-            Some("2026.1011.0-canary.7")
+            staging_version(".2026.1011.0-rc.7.tmp-98765-1760000000000"),
+            Some("2026.1011.0-rc.7")
         );
         // 不是暂存目录的名字一个都不认，宁可让进度条显示「依赖树」。
         assert_eq!(staging_version("2026.1011.0"), None);
@@ -1079,33 +1057,11 @@ mod tests {
     }
 
     #[test]
-    fn 预热的参数顺序不限也都能省() {
-        // 通道省掉时跟 check 一样默认 canary（装了这个项目的机器基本都在跟开发版）。
-        assert_eq!(
-            prefetch_args(&[], Channel::Canary).unwrap(),
-            (Channel::Canary, false)
-        );
-        assert_eq!(
-            prefetch_args(&["prod"], Channel::Canary).unwrap(),
-            (Channel::Prod, false)
-        );
-        // 两个参数谁先谁后都认：命令行上人怎么顺手怎么打。
-        for args in [
-            vec!["canary", "--background"],
-            vec!["--background", "canary"],
-            vec!["-b", "canary"],
-        ] {
-            assert_eq!(
-                prefetch_args(&args, Channel::Prod).unwrap(),
-                (Channel::Canary, true),
-                "args={args:?}"
-            );
-        }
-        // 拼错的通道必须当场报错，不能默默按默认值去灌另一个通道的包。
-        let err = prefetch_args(&["canry"], Channel::Canary)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("canry"), "实际: {err}");
+    fn 预热只支持正式版和后台参数() {
+        assert!(!prefetch_args(&[]).unwrap());
+        assert!(prefetch_args(&["--background"]).unwrap());
+        assert!(prefetch_args(&["prod", "-b"]).unwrap());
+        assert!(prefetch_args(&["canary"]).is_err());
     }
 
     /// 造一份跟实测结构一致的 lockfile 片段。字段取名和取值都照 npm 写的来。
@@ -1115,8 +1071,8 @@ mod tests {
                 // 根条目：npm 为这次解析现编的 package.json，没有包可下。
                 "": { "dependencies": { "paperclipai": "^2026.1015.0" } },
                 "node_modules/paperclipai": {
-                    "version": "2026.1015.0-canary.9",
-                    "resolved": "https://registry.npmjs.org/paperclipai/-/paperclipai-2026.1015.0-canary.9.tgz"
+                    "version": "2026.1015.0-rc.9",
+                    "resolved": "https://registry.npmjs.org/paperclipai/-/paperclipai-2026.1015.0-rc.9.tgz"
                 },
                 // 别名依赖：目录名是别名，真名在 name 字段上。
                 "node_modules/@openai/codex-linux-x64": {
@@ -1166,7 +1122,7 @@ mod tests {
                 // 别名条目按真名灌：按目录名（@openai/codex-linux-x64）去灌是 404。
                 "@openai/codex@0.156.1-linux-x64".to_string(),
                 "@openai/codex@0.160.0-linux-x64".to_string(),
-                "paperclipai@2026.1015.0-canary.9".to_string(),
+                "paperclipai@2026.1015.0-rc.9".to_string(),
             ]
         );
         assert_eq!(picked.bundled, 1, "inBundle 的不单独下");
@@ -1185,7 +1141,7 @@ mod tests {
         let picked = prefetch_specs(&lock_fixture(), &mac, NPM_REGISTRY);
         assert_eq!(
             picked.specs,
-            vec!["paperclipai@2026.1015.0-canary.9".to_string()]
+            vec!["paperclipai@2026.1015.0-rc.9".to_string()]
         );
         assert_eq!(picked.other_platform, 3);
     }
@@ -1200,8 +1156,8 @@ mod tests {
         let lock = serde_json::json!({
             "packages": {
                 "node_modules/paperclipai": {
-                    "version": "2026.1020.0-canary.3",
-                    "resolved": "https://registry.npmmirror.com/paperclipai/-/paperclipai-2026.1020.0-canary.3.tgz"
+                    "version": "2026.1020.0-rc.3",
+                    "resolved": "https://registry.npmmirror.com/paperclipai/-/paperclipai-2026.1020.0-rc.3.tgz"
                 },
                 "node_modules/other": {
                     "version": "1.0.0",
@@ -1210,7 +1166,7 @@ mod tests {
             }
         });
         let picked = prefetch_specs(&lock, &plat, NPM_MIRROR);
-        assert_eq!(picked.specs, vec!["paperclipai@2026.1020.0-canary.3"]);
+        assert_eq!(picked.specs, vec!["paperclipai@2026.1020.0-rc.3"]);
         assert_eq!(picked.foreign.len(), 1);
     }
 
@@ -1234,8 +1190,8 @@ mod tests {
     #[test]
     fn 认得出_npm_view_给的版本号() {
         assert_eq!(
-            npm_view_version("\"2026.1015.0-canary.9\"\n").as_deref(),
-            Some("2026.1015.0-canary.9")
+            npm_view_version("\"2026.1015.0-rc.9\"\n").as_deref(),
+            Some("2026.1015.0-rc.9")
         );
         // spec 命中多个版本时 npm 给数组，按升序，要的是最后那个。
         assert_eq!(

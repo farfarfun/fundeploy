@@ -64,13 +64,6 @@ impl Paperclip {
             .unwrap_or_else(|| NPM_MIRROR.to_string())
     }
 
-    pub(super) fn global_channel(&self) -> Channel {
-        std::fs::read_to_string(self.global_prefix().join(".fundeploy-channel"))
-            .ok()
-            .and_then(|s| Channel::parse(s.trim()).ok())
-            .unwrap_or(Channel::Prod)
-    }
-
     pub(super) fn prefetch_registry(&self) -> String {
         if is_executable(&env::home().join(".local/bin/paperclipai")) || self.install_via_npx {
             NPM_REGISTRY.to_string()
@@ -132,16 +125,16 @@ impl Paperclip {
 
     // ------------------------------------------------------------ 安装与升级
 
-    pub(super) fn install_channel(&self, ch: Channel) -> Result<()> {
+    pub(super) fn install_latest(&self) -> Result<()> {
         if !is_executable(&env::home().join(".local/bin/paperclipai")) && !self.install_via_npx {
-            return self.install_global_with_fallback(ch);
+            return self.install_global_with_fallback();
         }
         if self.using_global_cli() {
             bail!("已有 npm 镜像安装，不能同时使用 managed install；先卸载旧版再切换");
         }
         let npmrc = Npmrc::write(NPM_REGISTRY);
         let mut env = self.npm_env(npmrc.as_ref());
-        self.print_network_hint(ch);
+        self.print_network_hint();
 
         // 执行器优先级：本机已装的 CLI > npx。
         //
@@ -165,23 +158,13 @@ impl Paperclip {
                 // 只有这条路需要版本门槛：此时还没有 shim，npx 用的就是 PATH 上那个 node。
                 env.extend(self.node_env()?);
                 cmd::require("npx", "它随 Node.js 一起装：https://nodejs.org/")?;
-                for a in [
-                    "npx",
-                    "--yes",
-                    "--registry",
-                    NPM_REGISTRY,
-                    "paperclipai@latest",
-                ] {
+                for a in ["npx", "--yes", "--registry", NPM_REGISTRY, LATEST] {
                     argv.push(a.to_string());
                 }
             }
         }
         argv.push("install".to_string());
         argv.push("--yes".to_string());
-        if ch == Channel::Canary {
-            argv.push("--canary".to_string());
-        }
-
         let mut full = self.cli_env(&self.config());
         full.extend(env);
         // 走 npx 引导时，npx 自己那份下载是 npm 直接打在终端上的（那会儿暂存目录还不
@@ -196,7 +179,7 @@ impl Paperclip {
         self.must(&["--version"])
     }
 
-    fn install_global_with_fallback(&self, ch: Channel) -> Result<()> {
+    fn install_global_with_fallback(&self) -> Result<()> {
         let primary = self.global_registry();
         let mut registries = vec![primary.as_str()];
         if self.npm_registry.is_none() {
@@ -208,7 +191,7 @@ impl Paperclip {
         }
         let mut error = None;
         for registry in registries {
-            match self.install_global(ch, registry) {
+            match self.install_global(registry) {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     ui::warn(format!("从 {registry} 安装失败: {e}"));
@@ -219,18 +202,16 @@ impl Paperclip {
         Err(error.expect("至少有一个 npm 源"))
     }
 
-    fn install_global(&self, ch: Channel, registry: &str) -> Result<()> {
+    fn install_global(&self, registry: &str) -> Result<()> {
         let (npm, node_env) = self.npm_command()?;
         let npmrc = Npmrc::write(registry);
         let mut env = self.npm_env(npmrc.as_ref());
         env.extend(node_env);
         let prefix = self.global_prefix();
         ui::step(format!(
-            "从 {registry} 安装 Paperclip {} 到 {}",
-            ch.name(),
+            "从 {registry} 安装 Paperclip 正式版到 {}",
             prefix.display()
         ));
-        let spec = format!("paperclipai@{}", ch.dist_tag());
         let registry_arg = format!("--registry={registry}");
         let scope_arg = format!("--@paperclipai:registry={registry}");
         let prefix_arg = prefix.display().to_string();
@@ -241,7 +222,7 @@ impl Paperclip {
                 "--global",
                 "--prefix",
                 &prefix_arg,
-                &spec,
+                LATEST,
                 &registry_arg,
                 &scope_arg,
                 "--no-audit",
@@ -260,51 +241,38 @@ impl Paperclip {
         self.must(&["--version"])?;
         self.write_global_service_shim(&env)?;
         std::fs::write(prefix.join(".fundeploy-registry"), registry)
-            .context("保存 Paperclip npm 镜像地址失败")?;
-        std::fs::write(prefix.join(".fundeploy-channel"), ch.name())
-            .context("保存 Paperclip 安装通道失败")
+            .context("保存 Paperclip npm 镜像地址失败")
     }
 
-    pub(super) fn check(&self, ch: Channel) -> Result<()> {
-        let Some(c) = self.update_check(ch) else {
-            bail!(
-                "取不到 {} 通道的版本信息（网络不通，或者还没装 paperclipai）",
-                ch.name()
-            );
+    pub(super) fn check(&self) -> Result<()> {
+        let Some(c) = self.update_check() else {
+            bail!("取不到正式版的版本信息（网络不通，或者还没装 paperclipai）");
         };
         ui::info(format!("当前版本: {}", or_unknown(&c.current)));
-        ui::info(format!("通道目标: {}", or_unknown(&c.target)));
+        ui::info(format!("最新正式版: {}", or_unknown(&c.target)));
         if c.downgrade {
             ui::info("结论: 目标比当前旧，执行 upgrade 会是一次降级（要确认）");
         } else if c.available {
-            ui::info(format!(
-                "结论: 有新版可升，执行: PAPERCLIP_CHANNEL={} fundeploy service paperclip upgrade",
-                ch.name()
-            ));
-            ui::hint(format!(
-                "升级最久的一段是下载。想先把它跑完、等到真升级时只剩解包: \
-                 fundeploy service paperclip prefetch {} --background",
-                ch.name()
-            ));
+            ui::info("结论: 有新版可升，执行: fundeploy service paperclip upgrade");
+            ui::hint("提前下载依赖: fundeploy service paperclip prefetch --background");
         } else {
-            ui::info("结论: 已经是该通道的最新版");
+            ui::info("结论: 已经是最新正式版");
         }
         Ok(())
     }
 
-    pub(super) fn update_check(&self, ch: Channel) -> Option<UpdateCheck> {
+    pub(super) fn update_check(&self) -> Option<UpdateCheck> {
         if self.using_global_cli() {
             let (npm, node_env) = self.npm_command().ok()?;
             let registry = self.global_registry();
             let npmrc = Npmrc::write(&registry);
             let mut env = self.npm_env(npmrc.as_ref());
             env.extend(node_env);
-            let spec = format!("paperclipai@{}", ch.dist_tag());
             let out = cmd::try_run_with(
                 [
                     &npm,
                     "view",
-                    &spec,
+                    LATEST,
                     "version",
                     "--registry",
                     &registry,
@@ -325,7 +293,7 @@ impl Paperclip {
                 target,
             });
         }
-        let v = self.json(&["update", ch.flag(), "--check", "--json"])?;
+        let v = self.json(&["update", "--latest", "--check", "--json"])?;
         Some(UpdateCheck {
             current: v["currentVersion"].as_str().unwrap_or_default().to_string(),
             target: v["targetVersion"].as_str().unwrap_or_default().to_string(),
@@ -334,16 +302,15 @@ impl Paperclip {
         })
     }
 
-    pub(super) fn upgrade_channel(&self, ch: Channel) -> Result<()> {
-        let mut args: Vec<&str> = vec![ch.flag()];
+    pub(super) fn upgrade_latest(&self) -> Result<()> {
+        let mut args: Vec<&str> = vec!["--latest"];
         // 先问官方要不要动，别自己比版本号；已是最新时直接返回，免得先扫十万个文件算缓存大小。
-        if let Some(c) = self.update_check(ch) {
+        if let Some(c) = self.update_check() {
             if c.downgrade {
-                // canary 机器上 --latest 指向的 stable 往往比当前版本旧；官方 update
+                // 正式版可能比已安装的版本旧，官方 update
                 // 把这种情况当显式降级、要 -y 确认，不补的话非交互环境里会卡住。
                 ui::warn(format!(
-                    "{} 通道的 {} 比当前的 {} 旧，这是一次降级。",
-                    ch.name(),
+                    "正式版 {} 比当前的 {} 旧，这是一次降级。",
                     or_unknown(&c.target),
                     or_unknown(&c.current)
                 ));
@@ -360,15 +327,13 @@ impl Paperclip {
                 args.push("-y");
             } else if !c.available {
                 ui::info(format!(
-                    "已经是 {} 通道的最新版 {}，跳过更新（没有重启服务；要重启用 restart）",
-                    ch.name(),
+                    "已经是最新正式版 {}，跳过更新（没有重启服务；要重启用 restart）",
                     or_unknown(&c.current)
                 ));
                 return Ok(());
             } else {
                 ui::step(format!(
-                    "{} 通道有新版本: {} → {}",
-                    ch.name(),
+                    "正式版有新版本: {} → {}",
                     or_unknown(&c.current),
                     or_unknown(&c.target)
                 ));
@@ -379,7 +344,7 @@ impl Paperclip {
         let npm = if global {
             Vec::new()
         } else {
-            self.print_network_hint(ch);
+            self.print_network_hint();
             self.npm_env(npmrc.as_ref())
         };
         self.apply_update(&args, &npm)
@@ -418,14 +383,7 @@ impl Paperclip {
         argv.push("--no-backup");
         // update 是整条命令里最长的一段沉默：上游从头到尾只在最后 emit 一行。
         let update_result = if self.using_global_cli() {
-            let ch = if update_args.contains(&"--canary") {
-                Channel::Canary
-            } else if update_args.contains(&"--latest") {
-                Channel::Prod
-            } else {
-                bail!("npm 镜像安装没有 managed payload，无法使用官方 rollback");
-            };
-            self.install_global_with_fallback(ch).map(|_| 0)
+            self.install_global_with_fallback().map(|_| 0)
         } else {
             self.exec_watching(&argv, npm)
         };

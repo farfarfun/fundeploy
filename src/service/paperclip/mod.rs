@@ -66,7 +66,7 @@ const NPM_ALLOW_SCRIPTS: &str = "@embedded-postgres/darwin-arm64,@embedded-postg
 
 /// 下载量与落盘体积的比值。
 ///
-/// 实测 2026.1015.0-canary.9 在 linux-x64 上：要单独下的 tarball 431 个、合计
+/// 实测在 linux-x64 上：要单独下的 tarball 431 个、合计
 /// 0.97 GiB（数字来自灌完之后 `_cacache/index-v5` 里每条的 `size`），落盘 2.7 GiB。
 /// 比值上不去是因为树里最大的几项本来就是压过的二进制（codex 那个 155 MiB 的包解开
 /// 是 427 MiB）。
@@ -96,24 +96,16 @@ const DOWNGRADE_YES: &str = "FUNDEPLOY_PAPERCLIP_DOWNGRADE_YES";
 
 const EXTRAS: &[Extra] = &[
     Extra {
-        name: "install-canary",
-        about: "装开发版（官方 managed install）",
-    },
-    Extra {
         name: "check",
-        about: "只查有没有新版，什么都不改 [canary|prod]",
+        about: "只查有没有新版，什么都不改",
     },
     Extra {
         name: "prefetch",
-        about: "把下一版要下的 tarball 先灌进 npm 缓存 [canary|prod] [--background]",
+        about: "把下一版要下的 tarball 先灌进 npm 缓存 [--background]",
     },
     Extra {
         name: "backup",
         about: "备份数据库（官方 db:backup）",
-    },
-    Extra {
-        name: "channels",
-        about: "看发布通道和当前跟的那个",
     },
     Extra {
         name: "doctor",
@@ -141,48 +133,12 @@ const EXTRAS: &[Extra] = &[
     },
 ];
 
-// ------------------------------------------------------------------ 发布通道
+const LATEST: &str = "paperclipai@latest";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Channel {
-    Prod,
-    Canary,
-}
-
-impl Channel {
-    fn parse(s: &str) -> Result<Self> {
-        match s {
-            "canary" => Ok(Self::Canary),
-            "prod" | "latest" | "stable" => Ok(Self::Prod),
-            other => bail!("未知通道 {other}（支持 canary / prod）"),
-        }
-    }
-
-    /// 传给官方 `update` 的通道选项。
-    fn flag(self) -> &'static str {
-        match self {
-            Self::Prod => "--latest",
-            Self::Canary => "--canary",
-        }
-    }
-
-    /// 通道在 npm 上对应的 dist-tag。
-    ///
-    /// 只给 [`Paperclip::prefetch_target`] 在问不出官方版本时垫底用。它跟官方的通道
-    /// 解析不一定同步——实测 canary 的 dist-tag 是 2026.1015.0-canary.9，而同一时刻
-    /// `update --check --canary` 给的是 2026.1014.0-canary.11。
-    fn dist_tag(self) -> &'static str {
-        match self {
-            Self::Prod => "latest",
-            Self::Canary => "canary",
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Prod => "prod",
-            Self::Canary => "canary",
-        }
+fn require_stable(version: &str) -> Result<()> {
+    match version {
+        "prod" | "latest" | "stable" => Ok(()),
+        _ => bail!("Paperclip 只支持最新正式版，不能指定 {version}"),
     }
 }
 
@@ -247,8 +203,6 @@ pub struct Paperclip {
     /// 没有服务管理器时由 fundeploy 托管后台进程。`PAPERCLIP_FALLBACK=off` 关掉它，
     /// 维持官方行为。
     fallback: bool,
-    /// `PAPERCLIP_CHANNEL` 显式指定的通道，覆盖 install / upgrade 各自的默认值。
-    channel: Option<Channel>,
     proxy: Option<String>,
     no_proxy: Option<String>,
     network_hint: bool,
@@ -287,13 +241,6 @@ impl Paperclip {
             run_dir,
             log_file,
             fallback: env::str_or("PAPERCLIP_FALLBACK", "auto") != "off",
-            channel: env::opt("PAPERCLIP_CHANNEL").and_then(|v| match Channel::parse(&v) {
-                Ok(c) => Some(c),
-                Err(e) => {
-                    ui::warn(format!("{e}；PAPERCLIP_CHANNEL 当没设处理。"));
-                    None
-                }
-            }),
             proxy: env::opt("PAPERCLIP_HTTPS_PROXY").and_then(checked_proxy),
             no_proxy: env::opt("PAPERCLIP_NO_PROXY"),
             network_hint: env::flag("PAPERCLIP_NETWORK_HINT", true),
@@ -547,24 +494,14 @@ impl Service for Paperclip {
     }
 
     fn install(&self, version: Option<&str>) -> Result<()> {
-        let ch = match version {
-            None => self.channel.unwrap_or(Channel::Prod),
-            Some(v) => Channel::parse(v).context(
-                "paperclip 的 managed install 自己决定装哪个版本，钉不到指定版本；\
-                 这里的 --version 只认通道",
-            )?,
-        };
-        self.install_channel(ch)
+        if let Some(v) = version {
+            require_stable(v)?;
+        }
+        self.install_latest()
     }
 
     fn upgrade(&self) -> Result<()> {
-        // managed install 默认跟 canary；npm 安装跟随首次安装时选的通道。
-        let default = if self.using_global_cli() {
-            self.global_channel()
-        } else {
-            Channel::Canary
-        };
-        self.upgrade_channel(self.channel.unwrap_or(default))
+        self.upgrade_latest()
     }
 
     fn rollback(&self, version: &str) -> Result<()> {
@@ -576,7 +513,7 @@ impl Service for Paperclip {
             );
         }
         if self.using_global_cli() {
-            bail!("npm 镜像安装不保留 managed payload，无法 rollback；可重新安装指定通道");
+            bail!("npm 镜像安装不保留 managed payload，无法 rollback；可重新安装正式版");
         }
         let npmrc = Npmrc::write(NPM_REGISTRY);
         let npm = self.npm_env(npmrc.as_ref());
@@ -727,22 +664,14 @@ impl Service for Paperclip {
     fn extra(&self, name: &str, args: &[String]) -> Result<()> {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         match name {
-            "install-canary" => self.install_channel(Channel::Canary),
             "check" => {
-                let default = if self.using_global_cli() {
-                    self.global_channel()
-                } else {
-                    Channel::Canary
-                };
-                let ch = match args.first() {
-                    Some(s) => Channel::parse(s)?,
-                    None => self.channel.unwrap_or(default),
-                };
-                self.check(ch)
+                for arg in args {
+                    require_stable(arg)?;
+                }
+                self.check()
             }
             "prefetch" => self.prefetch(&args),
             "backup" => self.backup(&args),
-            "channels" => self.must(&prepend(&["channels"], &args)),
             "doctor" => self.must(&prepend(&["doctor"], &args)),
             "health" => self.must(&prepend(&["health"], &args)),
             "onboard" => self.onboard(&args),
@@ -842,15 +771,17 @@ mod tests {
     }
 
     #[test]
-    fn 通道只认那两个写法() {
-        assert_eq!(Channel::parse("canary").unwrap(), Channel::Canary);
-        for s in ["prod", "latest", "stable"] {
-            assert_eq!(Channel::parse(s).unwrap(), Channel::Prod);
+    fn 只支持最新正式版() {
+        for v in ["prod", "latest", "stable"] {
+            require_stable(v).unwrap();
         }
-        // 版本号不是通道。managed install 钉不到具体版本，这里必须拦住而不是
-        // 把它当成某个通道悄悄装一个别的版本。
-        let err = Channel::parse("2026.1008.0").unwrap_err().to_string();
-        assert!(err.contains("canary / prod"), "实际: {err}");
+        let pc = Paperclip::from_env();
+        assert!(pc.install(Some("2026.1008.0")).is_err());
+        assert!(pc.install(Some("canary")).is_err());
+        assert!(pc.extra("check", &["canary".into()]).is_err());
+        assert!(EXTRAS
+            .iter()
+            .all(|e| !matches!(e.name, "install-canary" | "channels")));
     }
 
     #[test]

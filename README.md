@@ -259,7 +259,7 @@ Paperclip 重启时先执行 `stop`，端口释放后再启动并检查 `/api/he
 停止时会等待运行中的任务退出，fundeploy 托管模式的等待上限由
 `PAPERCLIP_STOP_TIMEOUT_SEC` 控制（默认 300 秒）。
 
-`paperclip` 额外转发官方 CLI 的动作：`install-canary`、`check`、`backup`、`channels`、
+`paperclip` 的额外动作包括 `check`、`prefetch`、`backup`、
 `doctor`、`health`、`onboard`、`logs`、`plugin`、`service-install`。
 
 `funmill` 除整套启停/升级外，还完整接入了上游 `funmill` CLI 能力，包括：
@@ -291,9 +291,8 @@ fundeploy service funclash logs -n 80
 
 Linux 以无界面模式启动，可用 `FUNCLASH_PANEL_PORT`（默认 `8818`）、`FUNCLASH_ALLOW_LAN`（默认 `1`）和 `FUNCLASH_DATA_DIR`（默认 `~/.farfarfun/funclash/data`）覆盖默认行为。macOS 启动桌面应用，端口和局域网访问沿用「设置 → 常规 → 远程面板」中的配置，运行日志在应用的「日志」页面查看。两端均可通过 `FUNCLASH_INSTALL_METHOD` 指定安装方式（`apt`/`deb`/`rpm`/`appimage`/`brew`）。
 
-`fundeploy service paperclip install` 和 `fundeploy service paperclip install-canary` 在
-新安装时默认从 npm 镜像下载，安装到用户目录；
-无需设置环境变量。`upgrade` 跟随安装时选择的通道和实际成功使用的源；镜像失败时会
+`fundeploy service paperclip install` 默认从 npm 镜像安装正式版到用户目录。
+`check`、`prefetch` 和 `upgrade` 均以最新正式版为目标。`upgrade` 沿用上次安装成功的源，镜像失败时会
 自动改用官方 npm 源。已有 managed install 继续走原安装路径，避免暗中切换；该模式
 可用 `PAPERCLIP_HTTPS_PROXY=http://127.0.0.1:7890` 加速官方源。npm 全局安装不保留
 managed payload，因此不支持 `rollback`。
