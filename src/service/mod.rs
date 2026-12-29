@@ -37,6 +37,7 @@ pub mod paperclip;
 pub mod registry;
 mod settings;
 pub mod spec;
+pub(crate) mod systemd;
 pub mod upstream;
 pub mod venv;
 
@@ -82,6 +83,13 @@ pub trait Service {
     fn restart(&self) -> anyhow::Result<()>;
     fn status(&self) -> anyhow::Result<()>;
     fn uninstall(&self) -> anyhow::Result<()>;
+
+    fn autostart(&self, _enable: bool, _now: bool) -> anyhow::Result<()> {
+        anyhow::bail!(
+            "{} 不支持此开机自启操作。当前支持 Linux 上的 new-api、frpc、frps",
+            self.name()
+        )
+    }
 
     /// 这个服务额外支持的动作。绝大多数服务没有。
     fn extras(&self) -> &'static [Extra] {

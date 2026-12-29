@@ -19,7 +19,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use std::path::{Path, PathBuf};
 
-use super::{force_free_port, uninstall_env_var, Extra, Service, START_TIMEOUT};
+use super::{force_free_port, systemd, uninstall_env_var, Extra, Service, START_TIMEOUT};
 use crate::common::fs::guard_removable;
 use crate::common::platform::Platform;
 use crate::common::{archive, cmd, download, github, port, proc};
@@ -363,6 +363,20 @@ pub trait Daemon {
         let spec = self.spec();
         spec.validate()?;
         self.require_installed()?;
+        if systemd::supported(&spec.name)
+            && std::env::var_os("INVOCATION_ID").is_some()
+            && std::env::var("FUNDEPLOY_SYSTEMD_START").as_deref() == Ok(&spec.name)
+        {
+            if self.running() {
+                bail!("{} 已有进程在运行，systemd 不接管旧进程", spec.name);
+            }
+        } else if let Some(unit) = systemd::current(spec)? {
+            if unit.active || (unit.enabled && self.managed_pid(&spec.procs[0]).is_none()) {
+                unit.control("start")?;
+                ui::ok(format!("{} 已启动。", spec.name));
+                return Ok(());
+            }
+        }
         ensure_dirs(spec)?;
         self.ensure_config()?;
 
@@ -406,6 +420,9 @@ pub trait Daemon {
         let spec = self.spec();
         spec.validate()?;
         self.require_installed()?;
+        if systemd::current(spec)?.is_some_and(|unit| unit.active) {
+            bail!("{} 已由 systemd 启动，请先停止服务", spec.name);
+        }
         ensure_dirs(spec)?;
 
         // run 起的是全新一套。接管已有进程的话，前台一退就会把别人起的服务停掉。
@@ -476,6 +493,18 @@ pub trait Daemon {
     fn stop(&self) -> Result<()> {
         let spec = self.spec();
         spec.validate()?;
+        if let Some(unit) = systemd::current(spec)? {
+            if !unit.active {
+                return self.stop_managed(&spec.procs[0]);
+            }
+            if unit.enabled {
+                unit.control("stop")?;
+            } else {
+                unit.disable(true)?;
+            }
+            ui::info("已停止。");
+            return Ok(());
+        }
         // 逆序停：先停依赖别人的那个，它才不会在被依赖方消失后报一堆连接错误。
         let mut result = Ok(());
         for p in spec.procs.iter().rev() {
@@ -505,6 +534,15 @@ pub trait Daemon {
         let spec = self.spec();
         spec.validate()?;
         let mut card = ui::Card::new(&spec.name);
+        if systemd::supported(&spec.name) {
+            match systemd::status(spec) {
+                Ok(label) => card = card.row("开机自启", label),
+                Err(e) => {
+                    card = card.row("开机自启", "无法确认");
+                    ui::warn(e.to_string());
+                }
+            }
+        }
 
         match spec.installed_version() {
             Some(v) => card = card.row("版本", v),
@@ -610,6 +648,9 @@ pub trait Daemon {
         )?;
 
         self.stop()?;
+        if let Some(unit) = systemd::current(spec)? {
+            unit.disable(true)?;
+        }
         ui::blank();
 
         if spec.home.exists() {
@@ -745,6 +786,24 @@ pub trait Daemon {
         }
         Ok(())
     }
+
+    /// 启用自启前由 fundeploy 启动的后台进程仍在原会话。只停已确认的 PID。
+    fn stop_managed(&self, p: &Proc) -> Result<()> {
+        let Some(pid) = self.managed_pid(p) else {
+            ui::info("服务未运行。");
+            return Ok(());
+        };
+        let file = self.spec().pid_file(p);
+        if proc::protected(pid).is_some() || self.managed_pid(p) != Some(pid) {
+            bail!("无法确认 {} 进程归属，已中止停止操作", p.label);
+        }
+        proc::stop_pid(pid, START_TIMEOUT, true)?;
+        if proc::read_pid_file(&file) == Some(pid) {
+            std::fs::remove_file(file)?;
+        }
+        ui::info("已停止。");
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------- 安装细节
@@ -794,7 +853,10 @@ fn activate(
     let old = work.path().join("app.old");
     let staged = work.path().join("app");
     let had_old = app.try_exists()?;
-    let running = service.running();
+    let is_running = || -> Result<bool> {
+        Ok(systemd::current(spec)?.is_some_and(|unit| unit.active) || service.running())
+    };
+    let running = is_running()?;
     if running {
         ui::step("新包已就绪，停服切换版本");
         service.stop()?;
@@ -820,7 +882,7 @@ fn activate(
 
     let restore = (|| -> Result<()> {
         if switched {
-            if running && service.running() {
+            if running && is_running()? {
                 service.stop().context("停止新版本失败")?;
             }
             std::fs::rename(&app, &staged).context("移出新版本失败")?;
@@ -895,6 +957,9 @@ impl<T: Daemon> Service for Adapter<T> {
     }
     fn restart(&self) -> Result<()> {
         self.0.restart()
+    }
+    fn autostart(&self, enable: bool, now: bool) -> Result<()> {
+        systemd::set(&self.0, enable, now)
     }
     fn status(&self) -> Result<()> {
         self.0.status()

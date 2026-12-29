@@ -1,6 +1,7 @@
 //! 只操作 fundeploy 专属的用户服务，保留手工部署的 Hub 和 Runner。
 use super::{Instance, Role};
 use crate::common::{cmd, env, fs, proc};
+use crate::service::systemd::user_manager;
 use crate::ui;
 use anyhow::{ensure, Context, Result};
 use std::path::{Path, PathBuf};
@@ -26,41 +27,6 @@ UMask=0077
 WantedBy=default.target
 "
     )
-}
-
-// SSH、su 等会话有时只缺 XDG_RUNTIME_DIR。仅给 systemctl 补本用户的目录，
-// 不覆盖显式指定的总线，不改调用者的 shell 环境。
-fn user_manager() -> Result<Option<Vec<cmd::EnvEdit>>> {
-    if !cmd::has("systemctl") {
-        return Ok(None);
-    }
-    let mut vars = vec![("LC_ALL".to_owned(), Some("C".to_owned()))];
-    if env::opt("XDG_RUNTIME_DIR").is_none() && env::opt("DBUS_SESSION_BUS_ADDRESS").is_none() {
-        use std::os::unix::fs::MetadataExt;
-        // SAFETY: geteuid 不接受参数，也不访问调用方的内存。
-        let uid = unsafe { libc::geteuid() };
-        let dir = format!("/run/user/{uid}");
-        if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && m.uid() == uid) {
-            vars.push(("XDG_RUNTIME_DIR".to_owned(), Some(dir)));
-        }
-    }
-    let out = cmd::try_run_timeout_with(
-        ["systemctl", "--user", "show", "--property=Version"],
-        &vars,
-        Duration::from_secs(5),
-    )?
-    .context("检查用户级 systemd 超时，请先确认服务状态")?;
-    if out.success() {
-        return Ok(Some(vars));
-    }
-    let err = out.stderr.trim();
-    if (err.contains("Failed to connect to") && err.contains("bus"))
-        || err.contains("System has not been booted with systemd")
-        || err.contains("No medium found")
-    {
-        return Ok(None);
-    }
-    anyhow::bail!("检查用户级 systemd 失败：{err}")
 }
 
 fn xml(path: &Path) -> String {

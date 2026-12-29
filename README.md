@@ -154,6 +154,8 @@ fundeploy service funread status
 每个服务都支持 `config`、`install`、`upgrade`、`rollback <版本>`、`start`、`run`（前台）、
 `stop`、`restart`、`status`、`uninstall`。
 
+Linux 上的 New API 和 FRP 还支持 [开机自启](#linux-开机自启)，用 `enable`、`disable` 单独控制。
+
 运行 `fundeploy service <服务> config`，先查看配置文件完整路径、已保存的值、默认值和未设置项，再按提示修改。敏感项只显示是否已设置，回车保留原值。FRP、HAPI 和 FunFleet 可以先选择角色。只查看时加 `--show`，不会创建或修改配置。
 
 ```bash
@@ -237,6 +239,31 @@ fundeploy service farfarfun-web status
 `stop` 会复查 PID 和 TCP 监听端口。已确认归属的残留进程直接清理。归属不明时，交互终端会显示 PID、进程名和来源，逐个询问是否终止。
 **回车默认 Yes，无人值守时也按 Yes 处理**，只终止对应 PID。选择 No 会保留进程并中止本次重启。
 可用 `fundeploy port-kill <端口> --list` 预先查看占用者。`FUNDEPLOY_STOP_KILL_PORT_YES=1` 可以跳过交互确认。
+
+#### Linux 开机自启
+
+用安装服务的账号运行命令。先用 `config` 保存配置，再按需启用各个服务。FRP 两端可以分别在不同机器上启用。
+
+```bash
+fundeploy service new-api enable --now       # 开机自启并立即启动
+fundeploy service frp server enable --now    # 等同于 service frps enable --now
+fundeploy service frp client enable          # 只设自启，当前运行状态不变
+
+fundeploy service new-api status             # 查看运行状态、自启状态和日志路径
+fundeploy service frp status                 # 同时查看两端
+fundeploy service frpc disable               # 取消自启，保留正在运行的进程
+fundeploy service frps disable --now         # 取消自启并立即停止
+```
+
+启用后继续用 `fundeploy service <服务> start|stop|restart|upgrade` 管理。`stop` 只停本次运行，重启机器后仍会启动。已由 fundeploy 在后台启动的进程会保留，下一次 `restart` 或开机时由 systemd 启动。升级和回退沿用自启设置，卸载时清理对应的用户单元。
+
+需要 Linux 的 systemd 用户服务和 systemd-logind。首次启用会尝试为当前账号开启 linger，让用户服务在无人登录时也随系统启动。如果权限不足，请在原账号下执行 `sudo loginctl enable-linger "$(id -u)"` 后重试。linger 对整个账号生效，关闭某个服务的自启或卸载时会保留它。
+
+**已有手工部署的 frps** 可先用 `systemctl cat frps.service` 查看原配置，再用 `fundeploy service frp server config --show` 核对地址、端口和令牌设置。确认可以切换并安排好停机时间后，执行 `sudo systemctl disable --now frps.service`，再运行上面的服务端启用命令。如果原来使用用户单元，改用 `systemctl --user` 操作原单元。fundeploy 遇到同名服务正在运行或已设自启时会提示冲突，保留原服务和文件。
+
+用户单元默认为 `~/.config/systemd/user/fundeploy-<服务>.service`，服务名为 `new-api`、`frps` 或 `frpc`。启动时使用注册时的 fundeploy 绝对路径和服务目录，重新读取保存的配置。单元文件不写入口令、令牌或数据库连接串。临时 shell 环境变量不会自动保存，修改 New API 端口可用 `fundeploy service new-api config --set PORT=8801`。启动失败时用 `journalctl --user -u fundeploy-frps.service -n 50` 等命令查看原因。
+
+#### 其他服务的管理
 
 Paperclip 重启时先执行 `stop`，端口释放后再启动并检查 `/api/health`。
 停止时会等待运行中的任务退出，fundeploy 托管模式的等待上限由

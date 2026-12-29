@@ -518,7 +518,10 @@ pub(super) fn pick_and_run(svc: &dyn Service) -> Result<()> {
         bail!(no_action_hint(svc.name(), "service", svc.extras()));
     }
 
-    let actions = Action::menu();
+    let mut actions = Action::menu();
+    if !service::systemd::supported(svc.name()) {
+        actions.retain(|a| !matches!(a, Action::Enable { .. } | Action::Disable { .. }));
+    }
     let extras = svc.extras();
     let labels = action_labels(actions.iter().map(Action::label).collect(), extras);
 

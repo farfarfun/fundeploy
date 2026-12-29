@@ -297,6 +297,24 @@ enum Action {
     Stop,
     /// 重启
     Restart,
+    /// 启用开机自启（Linux systemd，支持 new-api、frpc、frps）
+    #[command(
+        override_usage = "fundeploy service <new-api|frpc|frps> enable [--now]\n       fundeploy service frp <client|server> enable [--now]"
+    )]
+    Enable {
+        /// 同时启动服务
+        #[arg(long)]
+        now: bool,
+    },
+    /// 关闭开机自启（Linux systemd，支持 new-api、frpc、frps）
+    #[command(
+        override_usage = "fundeploy service <new-api|frpc|frps> disable [--now]\n       fundeploy service frp <client|server> disable [--now]"
+    )]
+    Disable {
+        /// 同时停止服务
+        #[arg(long)]
+        now: bool,
+    },
     /// 看状态
     Status,
     /// 卸载
@@ -314,7 +332,7 @@ enum Action {
 ///
 /// [`Action::Extra`] 一旦生效，clap 就不再为拼错的子命令报错了——`statsu` 会被
 /// 原样收下。这份名单是用来把那条报错补回去的，有测试守着它和 clap 不脱节。
-const STANDARD: [&str; 10] = [
+const STANDARD: [&str; 12] = [
     "config",
     "install",
     "upgrade",
@@ -323,6 +341,8 @@ const STANDARD: [&str; 10] = [
     "run",
     "stop",
     "restart",
+    "enable",
+    "disable",
     "status",
     "uninstall",
 ];
@@ -338,6 +358,8 @@ impl Action {
             Action::Run => "run      前台运行".to_string(),
             Action::Stop => "stop     停止".to_string(),
             Action::Restart => "restart  重启".to_string(),
+            Action::Enable { .. } => "enable   开启开机自启".to_string(),
+            Action::Disable { .. } => "disable  关闭开机自启".to_string(),
             Action::Status => "status   看状态".to_string(),
             Action::Uninstall => "uninstall 卸载".to_string(),
             Action::Extra(argv) => argv.join(" "),
@@ -365,6 +387,8 @@ impl Action {
             Action::Start,
             Action::Stop,
             Action::Restart,
+            Action::Enable { now: false },
+            Action::Disable { now: false },
             Action::Install { version: None },
             Action::Upgrade,
             Action::Run,
@@ -386,6 +410,8 @@ impl Action {
             Action::Run => svc.run(),
             Action::Stop => svc.stop(),
             Action::Restart => svc.restart(),
+            Action::Enable { now } => svc.autostart(true, *now),
+            Action::Disable { now } => svc.autostart(false, *now),
             Action::Status => svc.status(),
             Action::Uninstall => svc.uninstall(),
             Action::Extra(argv) => run_extra(svc, argv),

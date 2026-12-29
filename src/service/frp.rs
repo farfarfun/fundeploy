@@ -107,6 +107,9 @@ impl Service for Group {
     fn restart(&self) -> Result<()> {
         choose_role()?.restart()
     }
+    fn autostart(&self, enable: bool, now: bool) -> Result<()> {
+        choose_role()?.autostart(enable, now)
+    }
     fn status(&self) -> Result<()> {
         daemon::boxed(client()).status()?;
         daemon::boxed(server()).status()

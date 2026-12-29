@@ -17,6 +17,14 @@ pub struct NewApi {
     spec: DaemonSpec,
 }
 
+pub(in crate::service) const NEW_API_DEFAULT_PORT: u16 = 8801;
+
+pub(in crate::service) fn new_api_saved_port(data: &std::path::Path) -> Option<u16> {
+    env_file_value(&data.join(".env"), "PORT")
+        .and_then(|v| v.parse::<u16>().ok())
+        .filter(|&p| p > 0)
+}
+
 pub(in crate::service) fn new_api() -> NewApi {
     let home = env_opt("NEW_API_SERVICE_HOME")
         .map(|s| expand_tilde(&s))
@@ -25,11 +33,9 @@ pub(in crate::service) fn new_api() -> NewApi {
     let configured_port = if env_opt("NEW_API_FORCE_SCRIPT_PORT").as_deref() == Some("1") {
         None
     } else {
-        env_file_value(&data.join(".env"), "PORT")
-            .and_then(|v| v.parse::<u16>().ok())
-            .filter(|&p| p > 0)
+        new_api_saved_port(&data)
     };
-    let port = configured_port.unwrap_or_else(|| env_port("NEW_API_PORT", 8801));
+    let port = configured_port.unwrap_or_else(|| env_port("NEW_API_PORT", NEW_API_DEFAULT_PORT));
     let host = env_str("NEW_API_HOST", "127.0.0.1");
 
     // 上游给三种附件，macOS 不分架构。
