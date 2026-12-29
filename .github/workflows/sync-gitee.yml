@@ -52,8 +52,16 @@ jobs:
             echo "::warning::没有 GITEE_TOKEN，只镜像 git，release 和附件不搬。"
           fi
 
+      # v1.3.1 的 funmirror 把 Gitee 对缺失版本返回的 HTTP 200 + null 当成解析失败。
+      # 暂用能识别 null 的 v1.2.0，保留 v1.3.1 的 SSH 保活设置。
+      - name: 设置 Gitee SSH 保活
+        run: |
+          install -d -m 0700 "$HOME/.ssh"
+          printf '\nHost gitee.com\n  ConnectTimeout 15\n  ServerAliveInterval 15\n  ServerAliveCountMax 3\n' >> "$HOME/.ssh/config"
+          chmod 0600 "$HOME/.ssh/config"
+
       - name: 镜像到 Gitee
-        uses: farfarfun-action/mirror-repo@v1.3.1
+        uses: farfarfun-action/mirror-repo@v1.2.0
         with:
           src: github/${{ github.repository_owner }}
           dst: gitee/${{ github.repository_owner }}
