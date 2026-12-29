@@ -29,7 +29,7 @@ jobs:
     # workflow_run 连失败的那次也会报 completed，别拿一次没发成的版去同步。
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 300 || 30 }}
     steps:
       # SSH key 管的是 git，建 release、传附件走的是 REST API，要的是另一个凭据。
       # 缺 token 时只降级掉 release 那一半，git 照搬——但要说出来，否则「Gitee 上
@@ -71,3 +71,5 @@ jobs:
           dst_token: ${{ secrets.GITEE_TOKEN }}
           repo-names: ${{ github.event.repository.name }}
           sync-releases: ${{ steps.creds.outputs.releases }}
+          # funmirror 按从旧到新上传。自动同步优先交付最新版，手动运行可补齐全部历史附件。
+          release-limit: ${{ github.event_name == 'workflow_dispatch' && '0' || '1' }}
