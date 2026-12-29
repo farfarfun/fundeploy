@@ -1,4 +1,5 @@
 //! Hub 配置与私有文件。安装不覆盖已有凭据，错误不携带输入或文件原文。
+use crate::service::config::{field, masked, preview};
 use crate::{common::env, ui};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::{CommandFactory, Parser};
@@ -325,38 +326,37 @@ impl Options {
     }
 }
 
-pub(super) fn show(home: &Path) -> Result<()> {
-    ui::info(format!("配置文件 {}", home.join(HUB).display()));
-    ui::heading("当前配置 · Hub");
-    let saved = read_optional(home)?;
-    let port = effective_port(saved.as_ref());
-    ui::kv("监听", Some(&format!("127.0.0.1:{port}")));
+fn show(saved: Option<&HubConfig>) {
+    let port = effective_port(saved);
+    field("Hub 监听", &format!("127.0.0.1:{port}"));
     if let Some(hub) = saved {
-        ui::kv("建议入口", hub.url.as_deref().or(Some("本机地址")));
-        ui::kv("所有者令牌", Some("******"));
-        ui::kv(
+        field("建议入口", hub.url.as_deref().unwrap_or("本机地址"));
+        masked("所有者令牌", true);
+        field(
             "隔离写入",
-            Some(if hub.writes {
+            if hub.writes {
                 "需单次授权"
             } else {
                 "关闭"
-            }),
+            },
         );
         for name in hub.runners.keys() {
-            ui::kv("已登记机器", Some(name));
+            field("已登记机器", name);
         }
     } else {
         ui::hint("尚未创建 Hub 配置");
     }
-    Ok(())
 }
 
 pub(super) fn configure(home: &Path, args: &[String]) -> Result<()> {
-    if matches!(args, [arg] if arg == "--show") {
-        return show(home);
-    }
     if matches!(args, [arg] if arg == "--help" || arg == "-h") {
         Options::command().print_help()?;
+        return Ok(());
+    }
+    preview(&[&home.join(HUB)])?;
+    let previous = read_optional(home)?;
+    show(previous.as_ref());
+    if matches!(args, [arg] if arg == "--show") {
         return Ok(());
     }
     if args.is_empty() && !ui::interactive() {
@@ -368,7 +368,6 @@ pub(super) fn configure(home: &Path, args: &[String]) -> Result<()> {
     let mut opts =
         Options::try_parse_from(std::iter::once("config").chain(args.iter().map(String::as_str)))
             .map_err(|_| anyhow!("配置参数无效，请查看 fundeploy service funfleet config --help"))?;
-    let previous = read_optional(home)?;
     let mut config = match &previous {
         Some(old) => old.clone(),
         None => HubConfig::fresh()?,

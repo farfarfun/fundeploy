@@ -9,7 +9,7 @@
 //! 所有端口、地址、包名、版本都可以用环境变量盖掉，变量名的规律是
 //! `<服务名大写>_<组件名大写>_<字段>`，例如 `FUNREAD_WEB_BACKEND_PORT`。
 
-mod daemon;
+pub(super) mod daemon;
 mod upstream;
 
 pub(super) use daemon::env_file_value;
@@ -58,8 +58,7 @@ const SERVICES: &[(&str, ServiceCtor)] = &[
         || upstream_family::boxed(upstream::funread_web()),
     ),
     ("funmill", || upstream_family::boxed(Funmill::from_env())),
-    ("frpc", || daemon_family::boxed(frp::client())),
-    ("frps", || daemon_family::boxed(frp::server())),
+    ("frp", || Box::new(frp::Group)),
     ("funclash", || Box::new(Funclash::from_env())),
     ("new-api", || daemon_family::boxed(daemon::new_api())),
     ("code-server", || {
@@ -103,6 +102,12 @@ pub fn names() -> Vec<String> {
 }
 
 pub fn find(name: &str) -> Option<Box<dyn Service>> {
+    // 保留旧命令和按进程名刷新的配置。
+    match name {
+        "frpc" => return Some(daemon_family::boxed(frp::client())),
+        "frps" => return Some(daemon_family::boxed(frp::server())),
+        _ => {}
+    }
     SERVICES
         .iter()
         .find(|(n, _)| *n == name)

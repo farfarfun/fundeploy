@@ -1,6 +1,6 @@
 # 发布 fundeploy
 
-发布由 [release.yml](../.github/workflows/release.yml) 驱动：推送 `v*` tag 后，四个平台的
+发布由 [release.yml](../.github/workflows/release.yml) 驱动：推送 `v*` tag 后，五个目标的
 二进制、`.deb` 和 GitHub Release 始终生成。
 
 **apt 源和 Homebrew formula 不在这个仓库里生成。** 它们由
@@ -24,7 +24,7 @@ git push origin "v${version}"
 工作流顺序：
 
 1. `check` —— 核对 tag 与 `Cargo.toml`
-2. `build` —— 四个 target 各出一个 `fundeploy-<target>.tar.gz`。Linux 走 musl 全静态，
+2. `build` —— Linux 和 macOS 各出两个 `fundeploy-<target>.tar.gz`，Windows 生成 `.zip`。Linux 走 musl 全静态，
    arm64 用原生 arm runner 构建而不是交叉编译
 3. `release` —— 打两个架构的 `.deb`、算 `SHA256SUMS`、发 Release
 4. `verify-install` —— 在 ubuntu x86_64 / ubuntu arm64 / macOS 上照 `install.sh` 真装一遍，

@@ -151,10 +151,14 @@ impl Funfleet {
     }
 
     fn check_paths(&self) -> Result<()> {
+        crate::common::fs::guard_removable(&self.0.home)?;
         ensure!(!self.0.home.is_symlink(), "FunFleet 目录不能是链接");
         for dir in [
             "app",
+            "app/funfleet",
+            "version",
             "data",
+            "data/funfleet.sqlite",
             "log",
             "run",
             "run/hub.pid",
@@ -242,6 +246,7 @@ impl Daemon for Funfleet {
             );
         }
         // Hub 从当前目录读取 web/ 和 SQLite。只链接静态资源，保留独立的数据目录。
+        crate::service::config::ensure_private_dir(&self.0.data_dir())?;
         let web = self.0.data_dir().join("web");
         let target = Path::new("../app/web");
         if web.is_symlink() {
@@ -385,10 +390,6 @@ impl Daemon for Funfleet {
     fn extras(&self) -> &'static [Extra] {
         &[
             Extra {
-                name: "config",
-                about: "配置 Hub 或 Runner，交互时选择角色",
-            },
-            Extra {
                 name: "hub",
                 about: "管理个人版 Hub、端口和令牌",
             },
@@ -407,33 +408,35 @@ impl Daemon for Funfleet {
         ]
     }
 
+    fn configure(&self, args: &[String]) -> Result<()> {
+        let home = &self.0.home;
+        match args.split_first() {
+            Some((s, rest)) if s == "runner" => runner::configure(home, rest),
+            Some((s, rest)) if s == "hub" || s == "master" => config::configure(home, rest),
+            Some((flag, [])) if flag == "--show" => {
+                config::configure(home, args)?;
+                runner::configure(home, args)
+            }
+            None if ui::interactive() => {
+                let role = inquire::Select::new(
+                    "选择 FunFleet 角色",
+                    vec!["Hub  网页管理端", "Runner  本机执行端"],
+                )
+                .prompt()?;
+                if role.starts_with("Runner") {
+                    runner::configure(home, args)
+                } else {
+                    config::configure(home, args)
+                }
+            }
+            _ => config::configure(home, args),
+        }
+    }
+
     fn extra(&self, name: &str, args: &[String]) -> Result<()> {
         match name {
             "hub" | "master" => self.dispatch(false, args),
             "runner" => self.dispatch(true, args),
-            "config" if matches!(args, [flag] if flag=="--show") => {
-                config::show(&self.0.home)?;
-                runner::show(&self.0.home)
-            }
-            "config" => match args.split_first() {
-                Some((s, rest)) if s == "runner" => runner::configure(&self.0.home, rest),
-                Some((s, rest)) if s == "hub" || s == "master" => {
-                    config::configure(&self.0.home, rest)
-                }
-                None if ui::interactive() => {
-                    let role = inquire::Select::new(
-                        "选择 FunFleet 角色",
-                        vec!["Hub  网页管理端", "Runner  本机执行端"],
-                    )
-                    .prompt()?;
-                    if role.starts_with("Runner") {
-                        runner::configure(&self.0.home, args)
-                    } else {
-                        config::configure(&self.0.home, args)
-                    }
-                }
-                _ => config::configure(&self.0.home, args),
-            },
             "token" => config::token(&self.0.home, args),
             _ => bail!("未知 FunFleet 动作 {name}"),
         }

@@ -65,11 +65,11 @@ impl Casdoor {
         Self { spec }
     }
 
-    fn config_path(&self) -> PathBuf {
+    pub(super) fn config_path(&self) -> PathBuf {
         self.spec.data_dir().join("app.conf")
     }
 
-    fn database_uri(&self) -> String {
+    pub(super) fn database_uri(&self) -> String {
         format!(
             "file:{}?cache=shared",
             self.spec.data_dir().join("casdoor.db").display()
@@ -141,7 +141,11 @@ impl Casdoor {
             bail!("{} 的权限必须是 0600", path.display());
         }
 
-        let cfg = Ini::load(&path)?;
+        self.check_settings(&Ini::load(&path)?)
+    }
+
+    pub(super) fn check_settings(&self, cfg: &Ini) -> Result<()> {
+        let path = self.config_path();
         for (key, expected) in [
             ("httpport", PORT.to_string()),
             ("runmode", "prod".into()),

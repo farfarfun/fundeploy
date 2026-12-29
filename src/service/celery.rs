@@ -50,14 +50,15 @@ pub struct Celery {
 
 impl Celery {
     pub fn from_env() -> Self {
+        let saved = super::settings::Settings::load("celery");
         let home = env::opt("CELERY_HOME")
             .map(|v| env::expand_tilde(&v))
             .unwrap_or_else(|| env::home().join("opt/celery"));
         let etc = home.join("etc");
 
-        let broker = env::str_or("CELERY_BROKER_URL", DEFAULT_BROKER);
-        let backend = env::str_or("CELERY_RESULT_BACKEND", &broker);
-        let app = env::str_or("CELERY_APP", SCAFFOLD_APP);
+        let broker = saved.text("CELERY_BROKER_URL", DEFAULT_BROKER);
+        let backend = saved.text("CELERY_RESULT_BACKEND", &broker);
+        let app = saved.text("CELERY_APP", SCAFFOLD_APP);
         let scaffold = app == SCAFFOLD_APP;
         let loglevel = env::str_or("CELERY_LOGLEVEL", "info");
 
@@ -70,14 +71,14 @@ impl Celery {
             "worker".to_string(),
             format!("--loglevel={loglevel}"),
         ];
-        if let Some(n) = env::opt("CELERY_CONCURRENCY").filter(|s| !s.is_empty()) {
+        if let Some(n) = saved.opt("CELERY_CONCURRENCY").filter(|s| !s.is_empty()) {
             worker_args.push(format!("--concurrency={n}"));
         }
 
         let mut procs =
             vec![Proc::new("worker", "Celery worker", "celery", cwd.clone()).args(worker_args)];
 
-        if env::flag("CELERY_BEAT", true) {
+        if saved.flag("CELERY_BEAT", true) {
             procs.push(
                 Proc::new("beat", "Celery beat", "celery", cwd.clone()).args(vec![
                     "-A".into(),
@@ -89,13 +90,13 @@ impl Celery {
         }
 
         let mut flower = None;
-        let fport = env::port("FLOWER_PORT", DEFAULT_FLOWER_PORT);
-        if env::flag("CELERY_FLOWER", true) {
+        let fport = saved.port("FLOWER_PORT", DEFAULT_FLOWER_PORT);
+        if saved.flag("CELERY_FLOWER", true) {
             // 默认只听回环。Flower 自己不带任何认证，却把任务参数（里面经常是
             // 凭据）和 revoke/terminate 全摆出来，绑 0.0.0.0 等于把这些交给整个
             // 局域网。
-            let addr = env::str_or("FLOWER_ADDRESS", "127.0.0.1");
-            let auth = env::opt("FLOWER_BASIC_AUTH").filter(|s| !s.is_empty());
+            let addr = saved.text("FLOWER_ADDRESS", "127.0.0.1");
+            let auth = saved.opt("FLOWER_BASIC_AUTH").filter(|s| !s.is_empty());
 
             let mut p = Proc::new("flower", "Flower", "celery", cwd.clone())
                 .args(vec![

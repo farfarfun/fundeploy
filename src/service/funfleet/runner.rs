@@ -1,6 +1,7 @@
 //! Runner 只登记一个仓库。机器名供本机核对，实际身份由 Hub 按令牌判定。
 use super::config::{self, endpoint, HubConfig};
 use crate::common::{cmd::EnvEdit, env, fs};
+use crate::service::config::{field, input, masked, preview};
 use crate::ui;
 use anyhow::{anyhow, ensure, Context, Result};
 use clap::{CommandFactory, Parser};
@@ -255,43 +256,36 @@ pub(super) fn load(home: &Path) -> Result<Runner> {
     Ok(runner)
 }
 
-pub(super) fn show(home: &Path) -> Result<()> {
-    ui::info(format!("配置文件 {}", home.join(FILE).display()));
-    ui::heading("当前配置 · Runner");
-    let Some(profile): Option<Runner> = config::read_private(home, FILE)? else {
+fn show(saved: Option<&Runner>) -> Result<()> {
+    let Some(profile) = saved else {
         ui::hint("尚未创建 Runner 配置");
         return Ok(());
     };
     // 预览无需运行 Git、连接 Hub 或创建 CODEX_HOME。只展示通过校验的地址。
     profile.validate_fields(None)?;
-    ui::kv("Hub", Some(&profile.hub));
-    ui::kv("机器", Some(&profile.name));
-    ui::kv("机器令牌", Some("******"));
-    ui::kv("授权仓库", profile.root.to_str());
+    field("Hub", &profile.hub);
+    field("机器", &profile.name);
+    masked("机器令牌", true);
+    field("授权仓库", &profile.root.to_string_lossy());
     if let Some(ca) = &profile.ca_cert {
-        ui::kv(
-            "Hub 私有 CA",
-            Some(&ca.to_string_lossy().escape_debug().to_string()),
-        );
+        field("Hub 私有 CA", &ca.to_string_lossy());
     }
-    ui::kv("并发数", Some(&profile.parallel.to_string()));
-    ui::kv(
+    field("并发数", &profile.parallel.to_string());
+    field(
         "Codex",
-        Some(if profile.app_server {
+        if profile.app_server {
             "app-server"
         } else {
             "exec"
-        }),
+        },
     );
-    if let Some(gateway) = profile.gateway {
+    if let Some(gateway) = &profile.gateway {
         let origin = url::Url::parse(&gateway.url)?
             .origin()
             .ascii_serialization();
-        ui::kv("网关", Some(&origin));
-        ui::kv("网关密钥", Some("******"));
-        if !gateway.model.is_empty() {
-            ui::kv("默认模型", Some(&gateway.model));
-        }
+        field("网关", &origin);
+        masked("网关密钥", true);
+        field("默认模型", &gateway.model);
     } else {
         ui::hint("使用本机 Codex 登录");
     }
@@ -299,11 +293,15 @@ pub(super) fn show(home: &Path) -> Result<()> {
 }
 
 pub(super) fn configure(home: &Path, args: &[String]) -> Result<()> {
-    if matches!(args, [arg] if arg == "--show") {
-        return show(home);
-    }
     if matches!(args, [arg] if arg == "--help" || arg == "-h") {
         Options::command().print_help()?;
+        return Ok(());
+    }
+    preview(&[&home.join(FILE)])?;
+    let old: Option<Runner> = config::read_private(home, FILE)?;
+    let old = old.as_ref();
+    show(old)?;
+    if matches!(args, [arg] if arg == "--show") {
         return Ok(());
     }
     let mut opts = Options::try_parse_from(
@@ -315,11 +313,6 @@ pub(super) fn configure(home: &Path, args: &[String]) -> Result<()> {
         !interactive || ui::interactive(),
         "请在终端运行向导，或用 config --help 查看参数"
     );
-    let old: Option<Runner> = config::read_private(home, FILE)?;
-    let old = old.as_ref();
-    if let Some(profile) = old {
-        profile.validate_fields(None)?;
-    }
     let local = config::read_optional(home)?;
     let address = local.as_ref().map(local_url).transpose()?;
     let default = old
@@ -358,15 +351,15 @@ pub(super) fn configure(home: &Path, args: &[String]) -> Result<()> {
         .unwrap_or_else(|| old.is_some_and(|p| p.app_server));
     let mut ca_cert = same_hub.and_then(|p| p.ca_cert.clone());
     if interactive {
-        opts.name = Some(ui::input("Hub 登记的机器名", default_name)?);
-        opts.root = Some(ui::input(
+        opts.name = Some(input("Hub 登记的机器名", default_name)?);
+        opts.root = Some(input(
             "授权的 Git 仓库",
             old.and_then(|p| p.root.to_str()).unwrap_or(""),
         )?);
         parallel = ui::input("并发数（1 到 4）", &parallel.to_string())?
             .parse()
             .context("并发数无效")?;
-        opts.ca_cert = Some(ui::input(
+        opts.ca_cert = Some(input(
             "Hub 私有 CA 文件（可留空，输入 - 清除）",
             ca_cert.as_deref().and_then(Path::to_str).unwrap_or(""),
         )?);

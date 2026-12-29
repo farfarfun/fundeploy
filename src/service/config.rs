@@ -4,6 +4,56 @@ use anyhow::{Context, Result};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use crate::ui;
+
+/// 只展示调用方明确选择的字段。凭据只传是否已设置，不传内容。
+pub(crate) fn preview(paths: &[&Path]) -> Result<()> {
+    for path in paths {
+        let path = std::path::absolute(path)?;
+        let state = if path.try_exists()? {
+            ""
+        } else {
+            "（尚未创建）"
+        };
+        ui::info(format!("配置文件 {}{state}", path.display()));
+    }
+    ui::heading("当前配置");
+    Ok(())
+}
+
+// 旧配置中的地址可能夹带 user:password 或查询令牌，输入提示也不能回显。
+fn private_value(value: &str) -> bool {
+    value.chars().any(char::is_control)
+        || (value.contains("://") && value.contains(['@', '?', '#']))
+}
+
+pub(crate) fn input(label: &str, default: &str) -> Result<String> {
+    if private_value(default) {
+        let value = ui::input(&format!("{label}（旧值已隐藏，回车保留）"), "")?;
+        return Ok(if value.is_empty() {
+            default.to_owned()
+        } else {
+            value
+        });
+    }
+    ui::input(label, default)
+}
+
+pub(crate) fn field(label: &str, value: &str) {
+    let value = if value.trim().is_empty() {
+        "未设置"
+    } else if private_value(value) {
+        "******（已隐藏）"
+    } else {
+        value
+    };
+    ui::kv(label, Some(value));
+}
+
+pub(crate) fn masked(label: &str, present: bool) {
+    field(label, if present { "******（已设置）" } else { "" });
+}
+
 /// 问 CLI 它实际在用哪个配置目录。
 ///
 /// 配置目录的位置会随上游版本变（同一个 fundeploy 要同时伺候新旧两种布局，一条

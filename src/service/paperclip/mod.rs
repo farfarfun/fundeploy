@@ -326,7 +326,7 @@ impl Paperclip {
         self.home.join("instances").join(&self.instance)
     }
 
-    fn config_path(&self) -> PathBuf {
+    pub(super) fn config_path(&self) -> PathBuf {
         self.instance_dir().join("config.json")
     }
 

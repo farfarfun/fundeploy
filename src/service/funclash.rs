@@ -107,17 +107,22 @@ pub struct Funclash {
 
 impl Funclash {
     pub fn from_env() -> Self {
+        let saved = super::settings::Settings::load("funclash");
         let home = env::opt("FUNCLASH_HOME")
             .map(|s| env::expand_tilde(&s))
             .unwrap_or_else(|| env::home().join(".farfarfun/funclash"));
-        let data_dir = env::opt("FUNCLASH_DATA_DIR")
+        let data_dir = saved
+            .opt("FUNCLASH_DATA_DIR")
             .map(|s| env::expand_tilde(&s))
             .unwrap_or_else(|| home.join("data"));
-        let port = env::opt("FUNCLASH_PANEL_PORT")
-            .and_then(|v| v.parse::<u16>().ok())
-            .filter(|&p| p > 0)
-            .unwrap_or_else(|| env::port("FUNCLASH_PORT", DEFAULT_PANEL_PORT));
-        let allow_lan = env::flag("FUNCLASH_ALLOW_LAN", true);
+        let port = env::port(
+            "FUNCLASH_PANEL_PORT",
+            env::port(
+                "FUNCLASH_PORT",
+                saved.stored_port("FUNCLASH_PANEL_PORT", DEFAULT_PANEL_PORT),
+            ),
+        );
+        let allow_lan = saved.flag("FUNCLASH_ALLOW_LAN", true);
 
         Self {
             repo: env::str_or("FUNCLASH_GITHUB_REPO", DEFAULT_REPO),

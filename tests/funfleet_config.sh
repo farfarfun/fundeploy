@@ -46,7 +46,7 @@ answer_prompt '本机监听端口'
 answer_prompt '建议 Runner 使用的 Hub 根地址'
 answer_prompt '启用需单次授权的隔离写入'
 answer_prompt '保留所有机器'
-wait_for_prompt '所有者令牌'
+wait_for_prompt '所有者令牌（回车'
 wizard_tmux send-keys -t "$role" -l "$owner"
 answer_prompt "${owner//?/*}"  # 提交前检查每个字符都已被掩码替换。
 wait_for_prompt wizard-complete

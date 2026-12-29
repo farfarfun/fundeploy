@@ -38,7 +38,7 @@ enum Command {
     Harmony(crate::harmony::Action),
     /// 本机资源面板（CPU、内存、磁盘、GPU）
     Monitor(crate::monitor::Options),
-    /// 服务管理
+    /// 服务管理（FRP 用 frp client <动作> 或 frp server <动作>）
     #[command(visible_alias = "svc")]
     Service {
         /// 服务名。不给就列出所有服务。
@@ -270,6 +270,12 @@ enum SourceAction {
 
 #[derive(Subcommand, Clone)]
 enum Action {
+    /// 查看和修改服务配置
+    #[command(disable_help_flag = true)]
+    Config {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// 安装
     Install {
         /// 钉到某个版本，不给就装最新版
@@ -304,11 +310,12 @@ enum Action {
     Extra(Vec<String>),
 }
 
-/// 九个标准动作的名字。
+/// 标准动作的名字。
 ///
 /// [`Action::Extra`] 一旦生效，clap 就不再为拼错的子命令报错了——`statsu` 会被
 /// 原样收下。这份名单是用来把那条报错补回去的，有测试守着它和 clap 不脱节。
-const STANDARD: [&str; 9] = [
+const STANDARD: [&str; 10] = [
+    "config",
     "install",
     "upgrade",
     "rollback",
@@ -323,6 +330,7 @@ const STANDARD: [&str; 9] = [
 impl Action {
     fn label(&self) -> String {
         match self {
+            Action::Config { .. } => "config   查看和修改配置".to_string(),
             Action::Install { .. } => "install  安装".to_string(),
             Action::Upgrade => "upgrade  升到最新版".to_string(),
             Action::Rollback { .. } => "rollback 回退到指定版本".to_string(),
@@ -353,6 +361,7 @@ impl Action {
     fn menu() -> Vec<Action> {
         vec![
             Action::Status,
+            Action::Config { args: vec![] },
             Action::Start,
             Action::Stop,
             Action::Restart,
@@ -369,6 +378,7 @@ impl Action {
 
     fn apply(&self, svc: &dyn Service) -> Result<()> {
         match self {
+            Action::Config { args } => svc.configure(args),
             Action::Install { version } => svc.install(version.as_deref()),
             Action::Upgrade => svc.upgrade(),
             Action::Rollback { version } => svc.rollback(version),
@@ -796,6 +806,20 @@ fn tool_status_all() {
     }
 }
 
+#[derive(Parser)]
+#[command(
+    bin_name = "fundeploy service frp",
+    no_binary_name = true,
+    disable_help_subcommand = true
+)]
+struct FrpCommand {
+    /// client 客户端（frpc）或 server 服务端（frps）
+    #[arg(value_parser = ["client", "server", "frpc", "frps"])]
+    role: String,
+    #[command(subcommand)]
+    action: Option<Action>,
+}
+
 fn service_cmd(name: Option<String>, action: Option<Action>) -> Result<()> {
     let Some(name) = name else {
         // 不给服务名时 clap 会把 `fundeploy service status` 里的 status 解析成
@@ -820,6 +844,15 @@ fn service_cmd(name: Option<String>, action: Option<Action>) -> Result<()> {
             }
         };
     };
+
+    if let ("frp", Some(Action::Extra(args))) = (name.as_str(), &action) {
+        let cmd = FrpCommand::parse_from(args);
+        let role = match cmd.role.as_str() {
+            "client" | "frpc" => "frpc",
+            _ => "frps",
+        };
+        return service_cmd(Some(role.into()), cmd.action);
+    }
 
     let svc = service::registry::find(&name).ok_or_else(|| {
         anyhow::anyhow!(

@@ -169,8 +169,25 @@ fundeploy service funread start
 fundeploy service funread status
 ```
 
-每个服务都是这套动作：`install`、`upgrade`、`rollback <版本>`、`start`、`run`（前台）、
+每个服务都支持 `config`、`install`、`upgrade`、`rollback <版本>`、`start`、`run`（前台）、
 `stop`、`restart`、`status`、`uninstall`。
+
+运行 `fundeploy service <服务> config`，先查看配置文件完整路径、已保存的值、默认值和未设置项，再按提示修改。敏感项只显示是否已设置，回车保留原值。FRP、HAPI 和 FunFleet 可以先选择角色。只查看时加 `--show`，不会创建或修改配置。
+
+```bash
+fundeploy service frp config --show              # 查看客户端和服务端
+fundeploy service hapi runner config --show     # 只看 Runner
+fundeploy service sub2api config                # 交互修改
+fundeploy service code-server config --help     # 查看支持的配置项
+fundeploy service code-server config --set CODE_SERVER_PORT=8903
+fundeploy service funmill config --from-env FUNMILL_API_KEY
+```
+
+FRP、HAPI 和 FunFleet 使用各自的参数。其他服务用 `--set KEY=VALUE` 指定普通字段，密码、令牌和数据库连接串请在终端隐藏输入，或用 `--from-env KEY` 从同名环境变量读取。可重复指定多个字段。保存前会检查输入，已有配置中未修改的字段会保留。建议更换监听端口前先停止运行中的服务，保存后再启动。
+
+- Casdoor、Funmill、New API、Sub2API、Funread、Courseware 和 Paperclip 使用各自的配置文件。Casdoor 需要先安装，Paperclip 首次配置会打开上游 `onboard` 向导。
+- 只通过启动参数或环境变量配置的服务把设置保存在 `~/.farfarfun/fundeploy/services/<服务>.ini`，显式环境变量优先。向导会单独标出识别到的环境变量及相关上游文件。只读项由上游管理。
+- `config` 不会自动迁移数据库或重置已有管理员密码。Airflow 管理员参数用于安装时创建用户。上游创建命令会通过进程参数接收密码，共享机器上请留意本机进程查看权限。macOS 的 FunClash 面板设置由桌面应用管理。
 
 Python 包默认通过 `uv pip install` 安装和升级：已有 CLI 时复用它对应的 Python
 环境；若当前生效的是历史 `uv tool` 安装，则走 `uv tool install` 以同步更新入口与
@@ -188,8 +205,7 @@ Python 包默认通过 `uv pip install` 安装和升级：已有 CLI 时复用�
 | `funflix` | funflix 前后端（18810 / 8810） |
 | `funread` | funread 前后端（18811 / 8811） |
 | `funmill` | funmill 任务执行 API（8813 / 8812） |
-| `frps` | [FRP 服务端](#frp)，默认监听 127.0.0.1:7000 |
-| `frpc` | [FRP 客户端](#frp)，主动连接 frps，按名称配置 TCP 映射 |
+| `frp` | [FRP](#frp) 客户端（frpc）与服务端（frps），服务端默认监听 127.0.0.1:8700 |
 | `funclash` | FunClash 代理客户端与远程网页面板（8818） |
 | `new-api` | new-api 中转网关（8801） |
 | `code-server` | 浏览器里的 VS Code（8803） |
@@ -203,7 +219,7 @@ Python 包默认通过 `uv pip install` 安装和升级：已有 CLI 时复用�
 
 Casdoor 的 Caddy、登录方式和 OIDC 接入说明见 [docs/casdoor.md](docs/casdoor.md)。
 
-Courseware 使用团队的 funpy / `@farfarfun` npm 源，安装前需配置源及读取权限。首次安装后运行 `courseware-api init` 生成 `~/.farfarfun/courseware/backend/config.json`，配置 PostgreSQL 连接后再次运行 `courseware-api init` 完成迁移，再运行 `courseware-api create-admin admin` 创建管理员。随后执行 `fundeploy service courseware start`；API 的生命周期命令同时管理课程同步 Worker。前端配置位于 `~/.farfarfun/courseware/frontend/config.json`，由 CLI 首次启动生成。`CW_CONFIG_FILE` / `CW_WEB_CONFIG_FILE` 可覆盖配置路径。
+Courseware 使用团队的 funpy / `@farfarfun` npm 源，安装前需配置源及读取权限。首次安装后运行 `fundeploy service courseware config` 填写 PostgreSQL 连接并生成 `~/.farfarfun/courseware/backend/config.json`，运行 `courseware-api init` 完成迁移，再运行 `courseware-api create-admin admin` 创建管理员。随后执行 `fundeploy service courseware start`；API 的生命周期命令同时管理课程同步 Worker。前端配置位于 `~/.farfarfun/courseware/frontend/config.json`，由 CLI 首次启动生成。`CW_CONFIG_FILE` / `CW_WEB_CONFIG_FILE` 可覆盖配置路径。
 
 Courseware 默认前端端口为 8817，避免与 funlesson 的 8814 冲突；已有 8814/frpc 入口可设置 `COURSEWARE_FRONTEND_PORT=8814`（并同步后端 `CW_PUBLIC_ORIGIN`）。`COURSEWARE_BACKEND_PORT` 会自动传入前端代理目标。frpc 只需转发前端端口，后端来源配置填写实际公网入口。升级前备份数据库和课程文件；数据库迁移需显式运行 `courseware-api init`，`rollback` 只回退软件包，不自动回退数据结构。
 新服务的目录与配置约定见 [开发规范](docs/development.md)。
@@ -319,7 +335,7 @@ Linux SSH 会话提示 `Failed to connect to bus: No medium found` 时，升级�
 
 #### FunFleet
 
-支持 Linux x86_64。每台机器安装一次，从 [FunFleet 正式版](https://github.com/farfarfun/funfleet/releases/tag/v0.1.0) 下载轻量包并核对 SHA-256。安装包含 Hub、Web 和 CLI，无需 Docker。此接入在 FunDeploy 0.3.45 之后合入，使用前可用 `fundeploy service` 确认列表里有 `funfleet`。
+支持 Linux x86_64。每台机器安装一次，从 [FunFleet 正式版](https://github.com/farfarfun/funfleet/releases/tag/v0.1.0) 下载轻量包并核对 SHA-256。安装包含 Hub、Web 和 CLI，无需 Docker。使用前可用 `fundeploy service` 确认列表里有 `funfleet`。
 
 ```bash
 fundeploy service funfleet install --version 0.1.0
@@ -369,46 +385,52 @@ fundeploy service funfleet runner restart
 
 #### FRP
 
+运行 `fundeploy service frp` 选择客户端（`client`，frpc）或服务端（`server`，frps），再选 `config`。也可以运行 `fundeploy service frp config` 直接选择要配置的角色。
+服务端可设置监听地址、端口、代理监听地址和共享令牌。客户端可设置服务端地址、端口、首次连接失败时是否退出、共享令牌，以及新增、编辑或删除 TCP 映射。每次可操作一条映射。
+`fundeploy service frp status` 同时查看两端状态。旧命令 `service frpc` 和 `service frps` 仍可用。
+
 `frps` 和 `frpc` 分别从 [官方发布页](https://github.com/fatedier/frp/releases) 安装并校验 SHA-256。
 默认安装最新可用版本，也可用 `install --version 0.72.1` 指定版本。首次安装只生成配置，不自动启动或创建映射。
+新配置默认使用 `8700`。升级会保留已有端口。若另一端仍使用旧端口 `7000`，请在新增端的 `config` 中填入同一端口。
 
 **同机试用**时，两端按默认地址安装会共用随机生成的令牌。若先把本机 `frps` 的监听端口改为其他值，首次安装的 `frpc` 会沿用该端口。假设本机已有 Web 服务监听 8817，下面将它映射到服务端的 18817。
 
 ```bash
-fundeploy service frps install
-fundeploy service frpc install
-fundeploy service frpc config --name courseware --local-port 8817 --remote-port 18817
-fundeploy service frps start
-fundeploy service frpc start
-fundeploy service frpc status
+fundeploy service frp server install
+fundeploy service frp client install
+fundeploy service frp client config --name courseware --local-port 8817 --remote-port 18817
+fundeploy service frp server start
+fundeploy service frp client start
+fundeploy service frp client status
 curl http://127.0.0.1:18817/
 ```
 
 **跨主机部署**时，在服务端安装 `frps`，在运行本地应用的机器上安装 `frpc`。分别运行
-`fundeploy service frps config` 和 `fundeploy service frpc config`，按提示输入同一个强随机令牌。
+`fundeploy service frp server config` 和 `fundeploy service frp client config`，按提示输入同一个强随机令牌。
 服务端的监听 IP 填客户端能访问的本机网卡地址，客户端填写对应的 IP 或域名。
 无人值守时可通过密钥管理工具在两台机器上为下列命令注入相同的 `FRP_TOKEN`。切换到新的远端地址时需重新提供令牌。
 
 ```bash
 # 服务端，示例地址替换成实际网卡 IP
-fundeploy service frps config --bind-addr 192.168.1.10 --bind-port 7000 --proxy-bind-addr 127.0.0.1
-fundeploy service frps start
+fundeploy service frp server config --bind-addr 192.168.1.10 --bind-port 8700 --proxy-bind-addr 127.0.0.1
+fundeploy service frp server start
 
 # 客户端
-fundeploy service frpc config --server-addr 192.168.1.10 --server-port 7000 \
+fundeploy service frp client config --server-addr 192.168.1.10 --server-port 8700 \
   --name courseware --local-ip 127.0.0.1 --local-port 8817 --remote-port 18817
-fundeploy service frpc start
+fundeploy service frp client start
 ```
 
-防火墙只允许受信任的客户端连接服务端 TCP 7000。映射端口默认只在服务端回环地址监听。
+防火墙只允许受信任的客户端连接服务端 TCP 8700。映射端口默认只在服务端回环地址监听。
 如需发布 Web 服务，可在服务端用 Caddy 或 Nginx 反向代理到 `127.0.0.1:18817`，配置 HTTPS 和访问控制。
 更改 `--proxy-bind-addr` 会影响所有映射端口，请先限制其可访问来源。
 
-重复使用同一个 `--name` 会更新对应的 TCP 映射。用 `config --help` 查看参数。高级设置或删除映射可编辑
-`~/.farfarfun/frps/data/frps.toml` 和 `~/.farfarfun/frpc/data/frpc.toml`。可以通过
+重复使用同一个 `--name` 会更新对应的 TCP 映射。运行 `fundeploy service frp config client --remove courseware` 删除指定映射，使用 `--login-fail-exit false` 让客户端首次连接失败后持续重试。
+两端参数分别见 `fundeploy service frp config server --help` 和 `fundeploy service frp config client --help`。
+配置自动保存到 `~/.farfarfun/frps/data/frps.toml` 和 `~/.farfarfun/frpc/data/frpc.toml`。可以通过
 `FRPS_SERVICE_HOME`、`FRPC_SERVICE_HOME` 指定各自的绝对根目录。配置文件权限为 `0600`，升级和回退保留原文件。
 已安装时，`config` 先调用官方 `verify`，通过后才替换配置。修改后对运行中的服务执行 `restart`。
-`frpc status` 检查客户端进程，实际连通性请在服务端访问映射端口验证。日志位于对应服务目录的 `log/main.log`。
+`frp client status` 检查客户端进程，实际连通性请在服务端访问映射端口验证。日志位于对应服务目录的 `log/main.log`。
 
 ### 开发工具链 `fundeploy dev`
 

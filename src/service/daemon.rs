@@ -202,6 +202,10 @@ pub trait Daemon {
         Ok(())
     }
 
+    fn configure(&self, args: &[String]) -> Result<()> {
+        super::settings::configure(&self.spec().name, args)
+    }
+
     fn extras(&self) -> &'static [Extra] {
         &[]
     }
@@ -897,6 +901,9 @@ impl<T: Daemon> Service for Adapter<T> {
     }
     fn uninstall(&self) -> Result<()> {
         self.0.uninstall()
+    }
+    fn configure(&self, args: &[String]) -> Result<()> {
+        self.0.configure(args)
     }
     fn extras(&self) -> &'static [Extra] {
         self.0.extras()

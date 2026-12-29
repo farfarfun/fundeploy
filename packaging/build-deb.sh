@@ -30,6 +30,8 @@ WORK="$(mktemp -d)"
 trap 'rm -rf -- "$WORK"' EXIT
 STAGE="${WORK}/root"
 
+# 包内目录和 control 的权限不能继承构建机的私有 umask（例如 0077）。
+umask 022
 install -D -m 0755 "$BIN" "${STAGE}/usr/bin/fundeploy"
 install -D -m 0644 "${ROOT}/LICENSE" "${STAGE}/usr/share/doc/fundeploy/copyright"
 

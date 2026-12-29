@@ -190,6 +190,17 @@ fn defaults_and_private_configuration_survive_uninstall() {
     fs::write(&db, b"preserve").unwrap();
     fleet.run(&["uninstall"], false);
     assert!(fleet.root.join("app/funfleet").is_file());
+    let version = fleet.root.join("version");
+    fs::remove_file(&version).unwrap();
+    std::os::unix::fs::symlink(&db, &version).unwrap();
+    fleet.check(
+        fleet
+            .command(&["uninstall"])
+            .env("FUNDEPLOY_FUNFLEET_UNINSTALL_YES", "1"),
+        false,
+    );
+    assert!(fleet.root.join("app/funfleet").is_file() && version.is_symlink());
+    fs::remove_file(&version).unwrap();
     fleet.uninstall();
     assert_eq!(fs::read(db).unwrap(), b"preserve");
     assert!(fleet.config() == auth);
@@ -455,6 +466,17 @@ fn github_release_hub_lifecycle() {
     let runner = auth["runners"]["local"].as_str().unwrap();
     fleet.run(&["start"], true);
     let first = fleet.pid("hub");
+    assert_eq!(
+        fleet
+            .root
+            .join("data")
+            .metadata()
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
     fleet.run(&["start"], true);
     assert_eq!(first, fleet.pid("hub"));
     let status = fleet.run(&["status"], true);

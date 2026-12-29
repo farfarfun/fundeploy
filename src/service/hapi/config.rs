@@ -1,7 +1,7 @@
 //! Master 与 Runner 的交互配置。密钥不进命令行、服务定义和启动脚本。
 use super::Instance;
 use crate::common::{cmd, env, fs};
-use crate::service::config::ensure_private_dir;
+use crate::service::config::{self, ensure_private_dir};
 use crate::ui;
 use anyhow::{ensure, Context, Result};
 use clap::{CommandFactory, Parser};
@@ -37,12 +37,15 @@ struct Options {
 }
 
 #[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
 pub(super) struct Profile {
     pub hub: String,
     pub name: String,
     pub root: PathBuf,
     pub gateway: Option<String>,
     pub model: String,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
 }
 
 fn endpoint(raw: &str, hub: bool) -> Result<String> {
@@ -92,7 +95,7 @@ fn read<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
         return Ok(T::default());
     }
     serde_json::from_slice(&std::fs::read(path)?)
-        .with_context(|| format!("无法解析 {}，已保留原文件", path.display()))
+        .map_err(|_| anyhow::anyhow!("无法解析 {}，已保留原文件", path.display()))
 }
 
 fn quote(s: &str) -> String {
@@ -106,12 +109,11 @@ impl Instance {
 
     pub(super) fn configure_runner(&self, args: &[String]) -> Result<()> {
         if matches!(args, [arg] if arg == "--help" || arg == "-h") {
-            Options::command().print_help()?;
+            Options::command()
+                .after_help("--show  仅查看当前配置，凭据打码")
+                .print_help()?;
             return Ok(());
         }
-        let mut opts = Options::try_parse_from(
-            std::iter::once("config").chain(args.iter().map(String::as_str)),
-        )?;
         let interactive = args.is_empty();
         ensure!(
             !interactive || ui::interactive(),
@@ -120,9 +122,34 @@ impl Instance {
         let state = self.base.join("state");
         let settings = state.join("settings.json");
         let key_file = self.base.join("codex.key");
+        config::preview(&[&self.base.join("profile.json"), &settings, &key_file])?;
         let mut auth: Map<String, Value> = read(&settings)?;
         let old = self.profile()?;
-        let mut p = Profile::default();
+        config::field("Hub 地址", &old.hub);
+        config::field("机器名", &old.name);
+        config::field("项目根目录", &old.root.to_string_lossy());
+        config::masked(
+            "Hub 访问令牌",
+            auth.get("cliApiToken")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty()),
+        );
+        config::field(
+            "Codex 网关",
+            old.gateway.as_deref().unwrap_or("未设置（沿用本机 CLI）"),
+        );
+        config::field("默认模型", &old.model);
+        config::masked("Codex API Key", key_file.try_exists()?);
+        if matches!(args, [arg] if arg == "--show") {
+            return Ok(());
+        }
+        let mut opts = Options::try_parse_from(
+            std::iter::once("config").chain(args.iter().map(String::as_str)),
+        )?;
+        let mut p = Profile {
+            extra: old.extra,
+            ..Profile::default()
+        };
         if interactive {
             ui::heading("HAPI Runner · 接入已有 Hub");
             let local = Instance::new(super::Role::Master).master_config().ok();
@@ -133,7 +160,7 @@ impl Instance {
             } else {
                 old.hub.clone()
             };
-            opts.hub = Some(ui::input("Hub 地址（https://主机名）", &default_hub)?);
+            opts.hub = Some(config::input("Hub 地址（https://主机名）", &default_hub)?);
             let host = if old.name.is_empty() {
                 cmd::capture(["hostname", "-s"])
                     .unwrap_or_default()
@@ -142,13 +169,13 @@ impl Instance {
             } else {
                 old.name.clone()
             };
-            opts.name = Some(ui::input("机器名", &host)?);
+            opts.name = Some(config::input("机器名", &host)?);
             let root = old
                 .root
                 .to_str()
                 .filter(|v| !v.is_empty())
                 .unwrap_or("~/workspace");
-            opts.root = Some(ui::input("项目根目录", root)?);
+            opts.root = Some(config::input("项目根目录", root)?);
         }
         p.hub = endpoint(opts.hub.as_deref().unwrap_or(&old.hub), true)?;
         p.name = opts.name.unwrap_or(old.name);
@@ -176,7 +203,7 @@ impl Instance {
                     .prompt()?;
             opts.native = !custom;
             if custom {
-                opts.gateway = Some(ui::input(
+                opts.gateway = Some(config::input(
                     "Codex API 地址（含 /v1）",
                     old.gateway.as_deref().unwrap_or(""),
                 )?);
@@ -209,7 +236,7 @@ impl Instance {
             )?);
             let default = if same { old.model } else { String::new() };
             p.model = if interactive {
-                ui::input("默认模型 ID（可留空）", &default)?
+                config::input("默认模型 ID（可留空）", &default)?
             } else {
                 opts.model.unwrap_or(default)
             };
@@ -376,9 +403,12 @@ struct MasterOptions {
 }
 
 #[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
 pub(super) struct Master {
     pub port: u16,
     pub url: String,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
 }
 
 impl Instance {
@@ -418,13 +448,13 @@ impl Instance {
     pub(super) fn configure_master(&self, args: &[String]) -> Result<()> {
         use std::io::Read;
         if matches!(args, [arg] if arg=="--help"||arg=="-h") {
-            MasterOptions::command().print_help()?;
+            MasterOptions::command()
+                .after_help("--show  仅查看当前配置，凭据打码")
+                .print_help()?;
             return Ok(());
         }
-        let opts = MasterOptions::try_parse_from(
-            std::iter::once("config").chain(args.iter().map(String::as_str)),
-        )?;
         let file = self.base.join("profile.json");
+        config::preview(&[&file, &self.master_settings()])?;
         let old: Master = read(&file)?;
         let mut auth: Map<String, Value> = read(&self.master_settings())?;
         let interactive = args.is_empty();
@@ -432,13 +462,34 @@ impl Instance {
             !interactive || ui::interactive(),
             "请在终端运行配置向导，或用 config --help 查看参数"
         );
+        config::field(
+            "监听端口",
+            &if old.port == 0 {
+                "未设置（默认 8819）".to_owned()
+            } else {
+                old.port.to_string()
+            },
+        );
+        config::field("网页访问地址", &old.url);
+        config::masked(
+            "访问令牌",
+            auth.get("cliApiToken")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty()),
+        );
+        if matches!(args, [arg] if arg == "--show") {
+            return Ok(());
+        }
+        let opts = MasterOptions::try_parse_from(
+            std::iter::once("config").chain(args.iter().map(String::as_str)),
+        )?;
         let mut port =
             opts.port
                 .map(|v| v.get())
                 .unwrap_or(if old.port == 0 { 8819 } else { old.port });
         if interactive {
             ui::heading("HAPI Master · 网页管理端");
-            port = ui::input("本机监听端口（127.0.0.1）", &port.to_string())?
+            port = config::input("本机监听端口（127.0.0.1）", &port.to_string())?
                 .parse()
                 .context("端口无效")?;
         }
@@ -449,7 +500,7 @@ impl Instance {
             old.url
         };
         let url = if interactive {
-            ui::input("网页访问地址（远程访问请填写 HTTPS 域名）", &default)?
+            config::input("网页访问地址（远程访问请填写 HTTPS 域名）", &default)?
         } else {
             opts.url.unwrap_or(default)
         };
@@ -496,7 +547,11 @@ impl Instance {
         )?;
         fs::write_atomic_mode(
             &file,
-            &serde_json::to_string_pretty(&Master { port, url })?,
+            &serde_json::to_string_pretty(&Master {
+                port,
+                url,
+                extra: old.extra,
+            })?,
             Some(0o600),
         )?;
         ui::ok("Master 配置已保存。用 fundeploy service hapi master token 查看访问令牌。");

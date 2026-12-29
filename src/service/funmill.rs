@@ -90,7 +90,7 @@ pub struct Funmill {
     /// `FUNMILL_HOME`，默认 `~/.farfarfun/funmill`。
     home: PathBuf,
     /// 默认配置文件路径：`FUNMILL_CONFIG` 或 `<home>/api/api.env`。
-    config_file: PathBuf,
+    pub(super) config_file: PathBuf,
     api_port: u16,
     backend_port: u16,
 }

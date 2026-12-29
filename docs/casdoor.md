@@ -31,7 +31,7 @@ fundeploy service casdoor install
 fundeploy service casdoor install --version 4.25.0
 ```
 
-编辑 `~/.farfarfun/casdoor/data/app.conf`，把 `origin` 改成真实的 `https://` 域名。
+运行 `fundeploy service casdoor config`，把 `origin` 改成真实的 `https://` 域名。向导顶部会显示 `app.conf` 的完整路径和当前配置。
 `initAdminPassword` 已生成；在新数据库首次启动时用于设置 `built-in/admin` 的
 bcrypt 密码。启动时会校验配置权限、真实 HTTPS 域名、管理员密码、数据库配置
 和 `8805` 端口。
@@ -50,7 +50,7 @@ CREATE ROLE casdoor LOGIN PASSWORD 'replace-with-strong-password';
 CREATE DATABASE casdoor OWNER casdoor;
 ```
 
-退出 `psql` 后，将 `~/.farfarfun/casdoor/data/app.conf` 中的数据库三项改为：
+退出 `psql` 后运行 `fundeploy service casdoor config`，按下列示例填写数据库类型、连接串和数据库名。连接串输入时隐藏。
 
 ```ini
 driverName = postgres

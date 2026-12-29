@@ -1,6 +1,6 @@
 //! 服务层。
 //!
-//! 对外只有一个 [`Service`]：装、升、退、起、跑、停、重启、查、卸这九个动作，
+//! 对外只有一个 [`Service`]：配置、装、升、退、起、跑、停、重启、查、卸，
 //! 命令行照着调就行。
 //!
 //! 往里分三族，分界线是**谁管进程**和**包从哪来**：
@@ -21,7 +21,7 @@
 //! 三族各自把生命周期实现一次，具体服务退化成一份声明。
 //!
 //! 三族都装不下的服务直接实现 [`Service`]（见 [`paperclip`]），并用
-//! [`Service::extras`] 把九个动作之外的东西挂出来。
+//! [`Service::extras`] 把标准动作之外的东西挂出来。
 
 pub mod airflow;
 pub mod casdoor;
@@ -35,6 +35,7 @@ pub mod funmill;
 pub mod hapi;
 pub mod paperclip;
 pub mod registry;
+mod settings;
 pub mod spec;
 pub mod upstream;
 pub mod venv;
@@ -66,6 +67,11 @@ pub trait Service {
     fn summary(&self) -> &str;
     /// 这个服务会占住的端口，列表里拿来提示。
     fn ports(&self) -> Vec<u16>;
+
+    /// 默认使用通用配置向导，多角色服务可自行分发。
+    fn configure(&self, args: &[String]) -> anyhow::Result<()> {
+        settings::configure(self.name(), args)
+    }
 
     fn install(&self, version: Option<&str>) -> anyhow::Result<()>;
     fn upgrade(&self) -> anyhow::Result<()>;
