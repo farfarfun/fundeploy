@@ -10,6 +10,7 @@
 - Linux 上的 New API、FRP 客户端和服务端新增 `enable`、`disable` 管理开机自启。可选用户级 `--user` 或系统级 `--system`，加 `--now` 同步启停。`status` 显示自启方式，启用前检查已有单元，升级保留自启设置，卸载清理对应单元。
 - 合并 FRP 入口，先选客户端或服务端，再配置和管理进程。保留 `frpc`、`frps` 旧命令和已有配置，新配置的默认端口改为 `8700`。客户端支持交互增删改 TCP 映射和设置首次连接失败后的重试行为。
 - 修复 code-server 的 IPv6 监听地址格式，保留 FunClash 的端口环境变量优先级，并在命令执行失败时隐藏密码参数。
+- 修复停止或重启服务时，偶尔把系统刚回收的后台进程误报为仍在运行的问题。
 - Paperclip 的安装、检查、预下载和升级统一使用最新正式版。移除 `install-canary`、`channels` 和 `PAPERCLIP_CHANNEL`，原来选择开发版的脚本需去掉通道参数。
 - 移除本仓库的镜像同步任务。装机脚本和直接自升级统一从 GitHub Releases 下载，技能同步改用 GitHub。旧技能目录会保留，可通过 `FUNDEPLOY_SKILLS_DIR` 指定新目录。
 

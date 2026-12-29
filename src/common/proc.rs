@@ -33,15 +33,12 @@ pub fn write_pid_file(path: &Path, pid: i32) -> Result<()> {
 /// 注意这回答的是「这个 PID 当前有活进程」，不是「还是原来那个进程」：PID 会被系统回收，
 /// 调用方在要据此发信号时，应当同时核对进程归属或端口（见 `managed_process` / `StopTarget`）。
 pub fn is_alive(pid: i32) -> bool {
-    if pid <= 0 {
+    // 最后用 kill -0 确认存在，避免把读取状态时刚被回收的进程误判为存活。
+    if pid <= 0 || is_zombie(pid) {
         return false;
     }
-    // signal 0 不投递信号，只做权限与存在性检查。
     let r = unsafe { libc::kill(pid, 0) };
-    if r != 0 {
-        return std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-    }
-    !is_zombie(pid)
+    r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 #[cfg(target_os = "linux")]
@@ -566,9 +563,12 @@ mod tests {
         assert!(is_alive(pid));
 
         stop_pid(pid, Duration::from_secs(5), false).unwrap();
-        let alive_before_wait = is_alive(pid);
-        let _ = child.wait();
-        assert!(!alive_before_wait, "待回收的进程应判定为已停止");
+        assert!(!is_alive(pid), "待回收的进程应判定为已停止");
+        let reaper = std::thread::spawn(move || child.wait().unwrap());
+        while !reaper.is_finished() {
+            assert!(!is_alive(pid), "回收中的进程应判定为已停止");
+        }
+        reaper.join().unwrap();
         assert!(!is_alive(pid));
     }
 
