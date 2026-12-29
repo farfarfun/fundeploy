@@ -1,4 +1,4 @@
-//! 同步 Gitee 上某个组织里的「技能」仓库。
+//! 同步 GitHub 组织里的技能仓库。
 //!
 //! 组织里名字带 `--` 的仓库才算技能仓库（命名约定是 `<领域>--<名字>`），别的
 //! 一概不碰。每个仓库在本地占一个同名子目录。
@@ -8,21 +8,18 @@
 //! 的工具会把它们当成当前环境的配置来用。
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
-use crate::common::{cmd, env, fs, par};
+use crate::common::{cmd, download, env, fs, par};
 use crate::ui;
 
 const DEFAULT_ORG: &str = "farfarfun-skills";
+const MANAGED_MARKER: &str = ".git/fundeploy-skill";
 const PER_PAGE: usize = 100;
 
-/// 翻页的上限。
-///
-/// Gitee 偶尔会对越界的页码返回最后一页而不是空数组，没有上限的话「翻到不足一页
-/// 为止」就永远翻不完。
+/// 为自定义 API 设置上限，防止服务端重复返回最后一页。
 const MAX_PAGES: usize = 50;
 
 /// 删本地仓库时跳过确认的环境变量。
@@ -50,7 +47,7 @@ impl Conf {
         };
         let api = env::str_or(
             "FUNDEPLOY_SKILLS_API",
-            &format!("https://gitee.com/api/v5/orgs/{org}/repos"),
+            &format!("https://api.github.com/orgs/{org}/repos"),
         );
         guard(&dir)?;
         Ok(Self { org, dir, api })
@@ -101,7 +98,7 @@ fn valid_repo(name: &str) -> bool {
 // ---------------------------------------------------------------- 远端
 
 #[derive(Deserialize)]
-struct GiteeRepo {
+struct Repo {
     name: String,
 }
 
@@ -113,23 +110,13 @@ struct Remote {
 }
 
 fn fetch_remote(c: &Conf) -> Result<Vec<Remote>> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .build();
-
     let mut names: Vec<String> = Vec::new();
     for page in 1..=MAX_PAGES {
-        let url = format!("{}?type=all&page={page}&per_page={PER_PAGE}", c.api);
-        let body = agent
-            .get(&url)
-            .set("User-Agent", "fundeploy")
-            .call()
-            .with_context(|| format!("查 Gitee 仓库列表失败: {url}"))?
-            .into_string()
-            .context("读 Gitee 的响应失败")?;
-        let page_repos: Vec<GiteeRepo> = serde_json::from_str(&body)
-            .with_context(|| format!("Gitee 第 {page} 页返回的不是仓库列表"))?;
+        let url = format!("{}?type=public&page={page}&per_page={PER_PAGE}", c.api);
+        let body =
+            download::get_text(&url).with_context(|| format!("查询 {} 的技能仓库失败", c.org))?;
+        let page_repos: Vec<Repo> = serde_json::from_str(&body)
+            .with_context(|| format!("第 {page} 页返回的不是仓库列表"))?;
 
         let n = page_repos.len();
         names.extend(
@@ -148,7 +135,7 @@ fn fetch_remote(c: &Conf) -> Result<Vec<Remote>> {
     Ok(names
         .into_iter()
         .map(|name| {
-            let url = format!("https://gitee.com/{}/{name}.git", c.org);
+            let url = format!("https://github.com/{}/{name}.git", c.org);
             Remote { name, url }
         })
         .collect())
@@ -229,11 +216,13 @@ impl Sync {
 
     /// 这个目录是不是我们装的那个仓库。
     ///
-    /// 判据是 origin 指向组织里的同名仓库，而不是「是不是个 git 仓库」。目标
-    /// 目录底下完全可能躺着一个人自己 clone 的同名仓库，只认名字就 `reset
-    /// --hard` 下去，洗掉的是别人的东西。
+    /// 默认目录也常用来开发。只接管自己克隆且 origin 仍然匹配的副本，避免
+    /// `reset --hard` 清掉同一 GitHub 仓库的开发工作区。
     fn managed(&self, name: &str) -> bool {
         let dir = self.dir_of(name);
+        if !dir.join(MANAGED_MARKER).is_file() {
+            return false;
+        }
         let Ok(o) = cmd::try_run([
             "git",
             "-C",
@@ -247,18 +236,16 @@ impl Sync {
         if !o.success() {
             return false;
         }
-        let actual = o.stdout.trim().trim_end_matches(".git");
-        if self
-            .url_of(name)
-            .is_some_and(|u| u.trim_end_matches(".git") == actual)
-        {
+        let origin = o.stdout.trim();
+        if self.url_of(name) == Some(origin) {
             return true;
         }
+        let actual = origin.strip_suffix(".git").unwrap_or(origin);
         let org = &self.conf.org;
         [
-            format!("https://gitee.com/{org}/{name}"),
-            format!("git@gitee.com:{org}/{name}"),
-            format!("ssh://git@gitee.com/{org}/{name}"),
+            format!("https://github.com/{org}/{name}"),
+            format!("git@github.com:{org}/{name}"),
+            format!("ssh://git@github.com/{org}/{name}"),
         ]
         .iter()
         .any(|e| e == actual)
@@ -373,11 +360,12 @@ impl Sync {
                     &["git", "clone", "--depth", "1", &url, &dir.to_string_lossy()],
                     quiet,
                 )?;
+                std::fs::write(dir.join(MANAGED_MARKER), b"")?;
                 strip_dot_dirs(&dir)?;
                 Ok(Did::Installed)
             }
             Ok(md) if !md.is_dir() || !self.managed(name) => Ok(Did::Skipped(format!(
-                "{} 已经被别的东西占着（不是这个组织的仓库），没动它。",
+                "{} 已存在且不由 fundeploy 管理，已保留。可用 FUNDEPLOY_SKILLS_DIR 指定新目录。",
                 dir.display()
             ))),
             Ok(_) => {
@@ -429,7 +417,7 @@ impl Sync {
                 ui::info(format!("{name} 本来就没装。"));
                 return Ok(());
             }
-            State::Foreign => bail!("{} 不是这个组织的仓库，没动它。", dir.display()),
+            State::Foreign => bail!("{} 不由 fundeploy 管理，已保留。", dir.display()),
             State::Dirty => bail!(
                 "{name} 有本地改动，没删。先 `git -C {} status` 看一眼。",
                 dir.display()
@@ -442,9 +430,7 @@ impl Sync {
 
     /// 装上缺的、更新已有的。
     ///
-    /// 并发做。每个仓库要一次 git 网络往返，实测到 Gitee 单次约 800 ms——二十几个
-    /// 仓库串行就是二十秒起步，而它们彼此毫无关系。这条命令的全部价值就是「一次
-    /// 把全部拉齐」，那就不该让人按住 Ctrl+C 犹豫要不要等下去。
+    /// 每个仓库都要一次独立的 git 网络往返，并发执行可减少等待。
     ///
     /// 输出不随完成顺序走：各仓库的 git 输出被捕获（见 [`Self::git`]），报告按远端
     /// 列表的固定顺序出。并发跑却想保留逐行进度的话，拿到的是八条 git 的进度条互相
@@ -872,24 +858,31 @@ mod tests {
     }
 
     #[test]
-    fn 别人的同名仓库不会被当成自己的() {
+    fn 只管理自己克隆且来源匹配的技能仓库() {
         let (_d, s, name) = 搭台();
-        // 目标目录里先放一个 origin 指向别处的同名仓库。
+        s.install_one(&name).unwrap();
         let dir = s.dir_of(&name);
-        std::fs::create_dir_all(&dir).unwrap();
         let p = dir.to_string_lossy().into_owned();
-        cmd::run(["git", "init", "-q", "-b", "main", &p]).unwrap();
-        cmd::run([
-            "git",
-            "-C",
-            &p,
-            "remote",
-            "add",
-            "origin",
-            "https://example.com/someone/demo--skills.git",
-        ])
-        .unwrap();
+        for (origin, state) in [
+            (
+                "https://example.com/testorg/demo--skills.git",
+                State::Foreign,
+            ),
+            ("https://github.com/other/demo--skills.git", State::Foreign),
+            (
+                "https://github.com/testorg/demo--skills.git.git",
+                State::Foreign,
+            ),
+            ("git@github.com:testorg/demo--skills.git", State::Clean),
+            ("ssh://git@github.com/testorg/demo--skills", State::Clean),
+            ("https://github.com/testorg/demo--skills.git", State::Clean),
+        ] {
+            cmd::run(["git", "-C", &p, "remote", "set-url", "origin", origin]).unwrap();
+            assert_eq!(s.state(&name), state, "{origin}");
+        }
 
+        // 手工克隆的同一仓库也不能接管。
+        std::fs::remove_file(dir.join(MANAGED_MARKER)).unwrap();
         assert_eq!(s.state(&name), State::Foreign);
         // 三条写操作都必须停手，否则洗掉的是别人的东西。
         assert!(s.install_one(&name).is_err());

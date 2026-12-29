@@ -182,7 +182,7 @@ jobs:
     needs: verify-install
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # Gitee 用整个发布流程的结果判断是否同步附件。
+    # 截图失败不影响已验证的发行包。
     continue-on-error: true
     permissions:
       contents: write

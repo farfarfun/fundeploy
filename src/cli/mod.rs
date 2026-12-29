@@ -92,7 +92,7 @@ enum Command {
         #[command(subcommand)]
         action: Option<AiAction>,
     },
-    /// 技能仓库同步（Gitee 上的 farfarfun-skills）
+    /// 技能仓库同步（GitHub 上的 farfarfun-skills）
     Skills {
         #[command(subcommand)]
         action: Option<SkillsAction>,
@@ -742,7 +742,6 @@ fn about() {
     ui::info("  brew tap farfarfun/packages https://github.com/farfarfun/packages");
     ui::info("  brew install farfarfun/packages/fundeploy");
     ui::hint("Homebrew 6.0 起第三方 tap 默认不可信，装之前先 brew trust farfarfun/packages");
-    ui::hint("GitHub 连不上就把 tap 的地址换成 https://gitee.com/farfarfun/packages");
     ui::blank();
     ui::hint("能管什么: fundeploy list");
 }

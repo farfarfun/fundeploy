@@ -26,23 +26,9 @@ curl -fsSL https://raw.githubusercontent.com/farfarfun/fundeploy/HEAD/install.sh
 | `FUNDEPLOY_VERSION` / `--version` | 装哪一版 | `latest` |
 | `FUNDEPLOY_BIN_DIR` / `--bin-dir` | 装到哪儿 | `~/.local/bin` |
 | `FUNDEPLOY_RELEASE_REPO` | 从哪个仓库的 release 取 | `farfarfun/fundeploy` |
-| `FUNDEPLOY_RELEASE_SOURCE` | 从 `github` 还是 `gitee` 取 | 先 GitHub，不通换 Gitee |
 | `FUNDEPLOY_GITHUB_HUB_PROXY_PREFIX` | GitHub 直连不通时的加速前缀 | 空 |
 
-### 国内网络
-
-GitHub 连不上时脚本会自动改用 Gitee 上的镜像，不用额外设置。嫌那一次探测（8 秒）
-慢就直接点名：
-
-```bash
-curl -fsSL https://gitee.com/farfarfun/fundeploy/raw/master/install.sh | FUNDEPLOY_RELEASE_SOURCE=gitee sh
-```
-
-连 `raw.githubusercontent.com` 都拿不到脚本本身时，就用上面这个 Gitee 的地址
-（Gitee 的 raw 路径要写分支名 `master`，没有 `HEAD` 这种写法）。
-
-镜像由 CI 从 GitHub 整仓同步过去，release 附件一并搬，两边的包字节一致、校验和
-是同一份。装完之后 `fundeploy upgrade` 认同一个变量，行为也一样。
+脚本从 GitHub Releases 下载程序和校验清单。直连受限时，可以为下载设置可信的 HTTPS 加速前缀。
 
 ### Homebrew
 
@@ -55,9 +41,6 @@ brew install fundeploy
 `tap` 那行要带 URL：`brew tap a/b` 默认去找 `github.com/a/homebrew-b`，而这个仓库还
 兼着 apt 源。`trust` 那行也不能省：Homebrew 6.0 起第三方 tap 默认不可信，不信任的话
 装会被拒。两步都只做一次。
-
-GitHub 连不上就把 tap 的 URL 换成 `https://gitee.com/farfarfun/packages`，后面两行
-照旧。下包那一步不用管：formula 里每个 `url` 都带了 Gitee `mirror`，brew 自己会回落。
 
 ### APT
 
@@ -72,8 +55,7 @@ sudo apt update && sudo apt install fundeploy
 这是 farfarfun 所有项目共用的源，加一次以后别的包也直接 `apt install`，见
 [farfarfun/packages](https://github.com/farfarfun/packages)。
 
-apt 这条路没有 Gitee 备份：deb 树是 Actions 部署到 GitHub Pages 的，不在 git 里，
-镜像仓库带不走它。`farfarfun.github.io` 连不上就用上面的装机脚本。
+如果连不上 `farfarfun.github.io`，可使用上面的装机脚本。
 
 ### 直接下二进制
 
@@ -509,7 +491,16 @@ fundeploy doctor github --undo  # 撤掉写进 git / ssh 配置里的东西
 ```bash
 fundeploy port-kill 8080 8081       # 查出谁占着端口，停掉它
 fundeploy port-kill 8080 --list     # 只看不动手
-fundeploy skills sync               # 同步 Gitee 上的 farfarfun-skills 仓库
+fundeploy skills sync               # 同步 GitHub 上 farfarfun-skills 组织的公开技能仓库
+```
+
+技能默认放在 `~/workspace/github/farfarfun-skills`。同步会覆盖受管副本的本地改动。
+手工克隆、旧版同步或已更换来源的同名目录会显示「目录冲突」，同步时会跳过，删除时也会保留。
+要保留原来的目录并另存一份，可指定新路径，后续操作沿用同一设置。
+
+```bash
+export FUNDEPLOY_SKILLS_DIR="$HOME/.local/share/fundeploy/skills"
+fundeploy skills sync
 ```
 
 ### 网络
@@ -518,18 +509,12 @@ fundeploy skills sync               # 同步 Gitee 上的 farfarfun-skills 仓�
 
 | 变量 | 作用 |
 | --- | --- |
-| `FUNDEPLOY_RELEASE_SOURCE` | `github` 或 `gitee`；只管 fundeploy 自己的升级 |
 | `FUNDEPLOY_GITHUB_HUB_PROXY_PREFIX` | 直连慢或不通时的加速前缀，必须 `https://` |
 | `GITHUB_TOKEN` / `GH_TOKEN` | 调 GitHub API 时带上 |
 
 匿名调 API 是每小时 60 次、按出口 IP 算，公司网和校园网很容易共用一个出口撞上限，
-症状是「查不到最新版本」。`gh auth login` 过的机器通常已经有 `GH_TOKEN` 了。
+症状是「查不到最新版本」。需要提高限额时，可设置 `GITHUB_TOKEN` 或 `GH_TOKEN`。
 token 只发往 `api.github.com`——配了加速前缀时不会跟着请求递给那个代理。
-
-`fundeploy upgrade` 默认先试 GitHub，连不上再换 Gitee 镜像，换的时候会出声。
-`FUNDEPLOY_RELEASE_SOURCE` 点了名就只用那一个，失败直接报错而不背着你换源。
-它只对 fundeploy 自己生效：装别的工具时取的是上游仓库的 release，那些我们没有
-镜像，一律直连 GitHub。加速前缀也只往 GitHub 的地址上套，不会拿去绕 Gitee。
 
 ## 开发
 

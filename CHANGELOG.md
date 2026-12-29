@@ -9,6 +9,7 @@
 - 合并 FRP 入口，先选客户端或服务端，再配置和管理进程。保留 `frpc`、`frps` 旧命令和已有配置，新配置的默认端口改为 `8700`。客户端支持交互增删改 TCP 映射和设置首次连接失败后的重试行为。
 - 修复 code-server 的 IPv6 监听地址格式，保留 FunClash 的端口环境变量优先级，并在命令执行失败时隐藏密码参数。
 - Paperclip 的安装、检查、预下载和升级统一使用最新正式版。移除 `install-canary`、`channels` 和 `PAPERCLIP_CHANNEL`，原来选择开发版的脚本需去掉通道参数。
+- 移除本仓库的镜像同步任务。装机脚本和直接自升级统一从 GitHub Releases 下载，技能同步改用 GitHub。旧技能目录会保留，可通过 `FUNDEPLOY_SKILLS_DIR` 指定新目录。
 
 ## [0.3.45] - 2026-12-27
 
@@ -296,7 +297,7 @@
 ### 变更
 
 - **`skills sync` 改成并发的。** 这是本次唯一收益可观的改动。每个技能仓库要一次
-  git 网络往返，实测到 Gitee 单次约 800 ms，而二十四个仓库彼此毫无关系 —— 串行跑
+  git 网络往返，当时实测单次约 800 ms，而二十四个仓库彼此毫无关系 —— 串行跑
   就是把等待时间一个个加起来。实测（用只读的 `git ls-remote` 量纯网络部分）：
 
   | | 串行 | 并发 8 |
@@ -326,7 +327,7 @@
   为此把「探」和「打印」拆成了两步，顺序输出不变。
 
 - **`skills list` 的仓库状态并发查。** 热缓存下 1.42 s → 1.29 s（9%），收益有限：
-  这条命令的大头是那一次 Gitee API 调用（约 1 秒，而且只发一个请求 —— `PER_PAGE`
+  这条命令的大头是那一次仓库列表 API 调用（约 1 秒，而且只发一个请求 —— `PER_PAGE`
   是 100，二十四个仓库一页就够，没有可省的往返）。冷缓存下好一些：二十五次
   `git status` 第一次跑要 2.3 s，热了之后只要 230 ms。
 
@@ -427,8 +428,7 @@
   人怎么装 —— 而那正是 [farfarfun/packages](https://github.com/farfarfun/packages)
   的用处：那边一个仓库同时是 apt 源和 Homebrew tap，管全组织的包，fundeploy 发版时
   只是通知它重建索引。现在 `about` 分三节列清组织、分发、本项目，底下再给出可以直接
-  复制的装机命令（装机脚本和 brew 两条），以及 `brew trust` 和 Gitee 备用地址这两个
-  一定会碰上的坑。
+  复制的装机命令（装机脚本和 brew 两条），并说明如何用 `brew trust` 信任第三方 tap。
 
   装机命令摆在卡片**外面**：它们比框里任何字段都长，塞进去只会把框撑到满屏，或者在
   窄终端下被中间省略成认不出的样子 —— 而这是要被复制去敲的东西，掐掉就没用了。
@@ -728,40 +728,7 @@
 
 ### 新增
 
-- **GitHub 连不上时改用 Gitee 镜像，装机和升级都支持。** 镜像一直在同步（CI 把
-  整个仓库连 release 附件一起搬过去），但装的时候用不上——地址是写死的 GitHub，
-  国内连不上就只能干看着。现在装机脚本和 `fundeploy upgrade` 都先试 GitHub、
-  不通再换 Gitee，换的时候会出声说一句，不会让人不知道这份是从哪儿下的。
-
-  `FUNDEPLOY_RELEASE_SOURCE=github|gitee` 可以点名。点了名就只用那一个，失败直接
-  报错——要确定性的人不该被背着换源。嫌默认那次探测慢的直接点 `gitee`。
-
-  脚本本身也能从 Gitee 取，这样连 `raw.githubusercontent.com` 都不通也装得上：
-
-  ```bash
-  curl -fsSL https://gitee.com/farfarfun/fundeploy/raw/master/install.sh | sh
-  ```
-
-  几处落地上的取舍：探测 GitHub 那一下把建连超时压到 8 秒并关掉重试，否则
-  「连不上就换一个」要先让人等三轮二十多秒；加速前缀只往 GitHub 的地址上套，
-  拿去绕 Gitee 只会把一个本来通的地址弄坏，而设了那个前缀的人恰恰就是会走到
-  Gitee 这条路上的人；校验和跟着包走同一个源，不会从 A 下包拿 B 的清单。
-
-  只管 fundeploy 自己。装别的工具取的是上游仓库的 release，那些没有镜像，照旧
-  直连 GitHub。
-
-- **`brew install` 同样有了 Gitee 退路。** formula 里每条 `url` 后面跟一条 Gitee
-  `mirror`（brew 原生支持，下包那一步它自己回落，不用配任何东西）；`brew tap` 做的
-  是 git clone，没法在 formula 里回落，所以把 tap 仓库也镜像了一份：
-
-  ```bash
-  brew tap farfarfun/packages https://gitee.com/farfarfun/packages
-  brew trust farfarfun/packages
-  brew install fundeploy
-  ```
-
-  apt 没有对应的路。deb 树是 Actions 部署到 GitHub Pages 的，不在 git 里，镜像
-  仓库带不走它——`farfarfun.github.io` 连不上就用装机脚本。
+- 这一版为装机脚本、自升级和 Homebrew 增加了备用下载源。程序包和校验清单从同一来源获取。
 
 ## [0.3.1] - 2026-10-13
 
@@ -937,15 +904,12 @@ Bash 保留在 `bak` 分支，`master` 上的 `scripts/` 与 `tests/` 已整体�
   |---|---|
   | `./install.sh install\|update\|uninstall` | `sh install.sh`（只有装这一件事） |
   | 装到 `~/.local/fundeploy/{bin,src}` | 装到 `~/.local/bin/fundeploy` 一个文件 |
-  | `--source github\|gitee` | 没有了，见下 |
+  | `--source` | 已移除，支持设置 GitHub 加速前缀 |
   | 自动往 `~/.bashrc` 写 PATH | 只打印该加的那一行 |
   | `fundeploy upgrade`（重跑装机脚本） | `fundeploy upgrade`（见「新增」） |
   | 卸载要跑脚本 | 删掉那个文件就行 |
 
-  `--source gitee` 去掉是因为它已经是个空承诺：Gitee 上的镜像仓库一个 release
-  都没有，这条路取不到任何东西。国内网络改走通用的镜像前缀
-  `FUNDEPLOY_GITHUB_HUB_PROXY_PREFIX`——那套机制本来就在，`fundeploy doctor
-  github` 也认它，比「换个仓库」覆盖面更大。
+  GitHub 直连受限时，可设置 `FUNDEPLOY_GITHUB_HUB_PROXY_PREFIX`。
 
   不再写 shell 配置，是因为偷偷往 `~/.bashrc` 里塞东西意味着卸载时得把它找回来
   删掉，而卸载这件事现在只是 `rm`，没有地方做这个清理。
@@ -955,7 +919,7 @@ Bash 保留在 `bak` 分支，`master` 上的 `scripts/` 与 `tests/` 已整体�
   | 原名 | 现在 |
   |---|---|
   | `FUNDEPLOY_ROOT` / `FUNDEPLOY_WRAPPER_ROOT` / `FUNDEPLOY_SRC_DIR` | `FUNDEPLOY_BIN_DIR`（默认 `~/.local/bin`） |
-  | `FUNDEPLOY_GITHUB_REPO` / `FUNDEPLOY_GITEE_REPO` | `FUNDEPLOY_RELEASE_REPO` |
+  | `FUNDEPLOY_GITHUB_REPO` | `FUNDEPLOY_RELEASE_REPO` |
   | `FUNDEPLOY_GIT_CLONE_REF` | `FUNDEPLOY_VERSION`（或 `--version`） |
   | `FUNDEPLOY_SKIP_GIT_PULL` | 没有了（不再有本地仓库） |
   | `FUNDEPLOY_SKIP_PROFILE_HINT` | 没有了（本来就不写配置了） |
@@ -1114,7 +1078,7 @@ Bash 保留在 `bak` 分支，`master` 上的 `scripts/` 与 `tests/` 已整体�
   - **三条通道并行探，整条命令 12 秒封顶。** Bash 版串行跑，三条都卡住就是
     三倍等待；`git ls-remote` 还没有连接超时可配，碰上丢包型防火墙能耗两分钟。
 
-- **`fundeploy skills`：技能仓库同步。** 把 Gitee 组织里名字带 `--` 的仓库同步
+- **`fundeploy skills`：技能仓库同步。** 把组织里名字带 `--` 的仓库同步
   到本地一个目录，每个仓库一个子目录；同步完把除 `.git` 之外的点目录递归删掉
   （`.github`、`.cursor`、`.claude` 装的是那个仓库自己开发时的配置，跟过来会被
   读技能的工具当成当前环境的配置来用）。
@@ -1133,7 +1097,7 @@ Bash 保留在 `bak` 分支，`master` 上的 `scripts/` 与 `tests/` 已整体�
   - **一个仓库失败不带停剩下的。** Bash 版 `_run_many` 碰上出错就整条命令退出，
     而这条命令的价值恰恰在于一次把几十个拉齐——中途断掉等于每次都得从头再来。
     现在逐个记账，末尾汇总「装了几个、更新几个、跳过几个」，有失败才非零退出。
-  - **翻页有上限。** Bash 版 `while true` 一直翻到空页为止；Gitee 对越界页码
+  - **翻页有上限。** Bash 版 `while true` 一直翻到空页为止；当时的 API 对越界页码
     偶尔返回最后一页而不是空数组，撞上就是死循环。现在 50 页封顶。
   - **符号链接不会被当成已安装的仓库。** Bash 版用 `-d` 判目录，而 `-d` 会跟随
     符号链接：目标目录里有一条同名链接指向别处，`reset --hard` / 递归删除动的
@@ -1582,7 +1546,7 @@ Bash 保留在 `bak` 分支，`master` 上的 `scripts/` 与 `tests/` 已整体�
 - 新增 `funfluid-web` 服务模块（install / start / stop / restart / status）。
 - 新增 `fungame-web` 服务模块（后端 + 管理端 + 客户端三进程编排）。
 - 新增 `funlesson-web` 服务模块（前后端一体化管理）。
-- 新增 `sync-gitee` workflow，每次 push 镜像到 Gitee。
+- 新增在每次推送后同步仓库的镜像工作流。
 - README 补充「关于 farfarfun」组织介绍区块，末尾附 MIT 协议说明句。
 
 ### 修复
@@ -1591,7 +1555,7 @@ Bash 保留在 `bak` 分支，`master` 上的 `scripts/` 与 `tests/` 已整体�
 - 前端类服务：修正 pnpm 的 `@latest` dist-tag 解析问题。
 - `funfluid-web`：显式导出 `FUNFLUID_CONFIG_DIR` / `FUNFLUID_DATA_DIR`。
 - `funflix-web`：后端改用 `funflix-api`（跟随 funflix 仓库拆分）。
-- `sync-gitee`：只推 heads/tags，GitHub 的 PR ref 会被 Gitee 当隐藏 ref 拒绝。
+- 镜像工作流只推送分支和标签，避免远端拒绝 GitHub 的 PR 引用。
 - `install_smoke`：收紧 PATH 时保持 node 可达，否则服务 status 用例假失败。
 - `.gitignore` 补齐 `__pycache__/`、`*.pyc`、`*.db`、`*.rar`、`.venv/`、`.run/`、
   `node_modules/` 等规范要求的规则。

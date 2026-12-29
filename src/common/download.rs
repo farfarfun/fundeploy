@@ -22,12 +22,6 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 /// 建连超时。
 const CONNECT: Duration = Duration::from_secs(15);
 
-/// 探测时的建连超时。
-///
-/// 「连不上就换个源」的第一下只是探路，等满 15 秒没有意义——结果都是换条路
-/// 再来一次，那 15 秒纯粹是人盯着光标干等。
-const PROBE_CONNECT: Duration = Duration::from_secs(8);
-
 /// 改写策略。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rewrite {
@@ -155,39 +149,21 @@ pub fn hint_mirror() {
     );
 }
 
-fn build_agent(connect: Duration) -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(connect)
-        .timeout_read(TIMEOUT)
-        .timeout_write(TIMEOUT)
-        .build()
-}
-
 fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| build_agent(CONNECT))
-}
-
-fn probe_agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| build_agent(PROBE_CONNECT))
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(CONNECT)
+            .timeout_read(TIMEOUT)
+            .timeout_write(TIMEOUT)
+            .build()
+    })
 }
 
 /// 取一段文本（API 响应）。
 pub fn get_text(url: &str) -> Result<String> {
-    get_text_with(agent(), url)
-}
-
-/// 和 [`get_text`] 一样，但建连超时短一些。
-///
-/// 用在「这一个源连不上就换下一个」的探测上。
-pub fn get_text_probe(url: &str) -> Result<String> {
-    get_text_with(probe_agent(), url)
-}
-
-fn get_text_with(client: &ureq::Agent, url: &str) -> Result<String> {
     let url = Rewrite::from_env().apply(url);
-    let mut req = client.get(&url).set("User-Agent", "fundeploy");
+    let mut req = agent().get(&url).set("User-Agent", "fundeploy");
     if https_host(&url).as_deref() == Some("api.github.com") {
         req = req.set("Accept", "application/vnd.github+json");
     }

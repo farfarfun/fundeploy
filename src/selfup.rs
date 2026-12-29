@@ -10,12 +10,7 @@
 //!   末尾「交回原渠道」那一节）。原地换那边是不知情的，下一次 `brew upgrade` 会把
 //!   换上去的盖回去。
 //!
-//! 下载源是 GitHub Releases，连不上则换 Gitee 上那份镜像（见
-//! [`crate::common::github::Source`]）。第三方加速前缀是另一回事，走
-//! [`crate::common::download`] 里那套改写。
-//!
-//! 两者并存而不至于让「这次到底从哪儿下的」说不清，靠的是：换了源一定出声，
-//! 而且 `FUNDEPLOY_RELEASE_SOURCE` 点了名就绝不背着人再换。
+//! 直接安装的二进制从 GitHub Releases 升级，可通过 [`crate::common::download`] 配置加速前缀。
 
 use std::path::{Path, PathBuf};
 
@@ -92,25 +87,10 @@ fn check_only(version: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// 取发布信息，顺带把「这次是从哪儿取的」说清楚。
 fn fetch(version: Option<&str>) -> Result<github::Release> {
-    Ok(fetch_from(version)?.0)
-}
-
-/// 同 [`fetch`]，但把源也带出来——下载那条路要靠它决定还提不提加速前缀。
-fn fetch_from(version: Option<&str>) -> Result<(github::Release, github::Source)> {
     let repo = env::str_or("FUNDEPLOY_RELEASE_REPO", REPO);
     let tag = version.map(github::tag_of).transpose()?;
-    let got = github::fetch_release(&repo, tag.as_deref())?;
-    // 不在 GitHub 上就说一声，而且要说清是哪一种。被动回落是警告（网络有问题）；
-    // 主动点名只是陈述——但也不能不说：这变量多半写在某个 shell 配置里，设完就
-    // 忘，几个月后「怎么升不上新版」的答案就在这一行。
-    match (got.source, got.fell_back) {
-        (github::Source::GitHub, _) => {}
-        (s, true) => ui::warn(format!("GitHub 连不上，改用 {} 上那份镜像。", s.label())),
-        (s, false) => ui::info(format!("按 FUNDEPLOY_RELEASE_SOURCE 从 {} 取。", s.label())),
-    }
-    Ok((got.release, got.source))
+    github::fetch_release(&repo, tag.as_deref())
 }
 
 /// 自己管的那种安装：下 Release 里的 tar.gz，换掉 `exe`。
@@ -118,7 +98,7 @@ fn from_release(version: Option<&str>, exe: &Path) -> Result<()> {
     let plat = Platform::current()?;
     let want = asset_name(plat);
 
-    let (rel, source) = fetch_from(version)?;
+    let rel = fetch(version)?;
     let newest = rel.version();
 
     ui::kv("当前版本", Some(crate::VERSION));
@@ -137,10 +117,7 @@ fn from_release(version: Option<&str>, exe: &Path) -> Result<()> {
         );
     };
 
-    // 已经落到镜像上了就别再提加速前缀，那条提示是给直连 GitHub 的人看的。
-    if source == github::Source::GitHub {
-        download::hint_mirror();
-    }
+    download::hint_mirror();
     let scratch = fs::Scratch::new("selfup")?;
     let pkg = scratch.path().join(&want);
     let got_sha = download::to_file_sha256(
@@ -990,6 +967,38 @@ mod tests {
             archive::make_executable(&p).unwrap();
         }
         p
+    }
+
+    #[test]
+    fn 装机脚本下载失败也只请求指定的_github_地址() {
+        let asset = asset_name(Platform::current().unwrap());
+        for (version, proxy, path) in [
+            ("latest", "", "latest/download"),
+            ("1.2.3", "", "download/v1.2.3"),
+            ("v1.2.3", "https://proxy.example/", "download/v1.2.3"),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            fake(
+                d.path(),
+                "curl",
+                "#!/bin/sh\nfor arg do :; done\necho \"$arg\" >> \"$HOME/urls\"\nexit 1\n",
+                true,
+            );
+            let out = std::process::Command::new("sh")
+                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/install.sh"))
+                .env_clear()
+                .env("HOME", d.path())
+                .env("PATH", format!("{}:/usr/bin:/bin", d.path().display()))
+                .env("FUNDEPLOY_VERSION", version)
+                .env("FUNDEPLOY_GITHUB_HUB_PROXY_PREFIX", proxy)
+                .output()
+                .unwrap();
+            assert!(!out.status.success());
+            assert_eq!(
+                std::fs::read_to_string(d.path().join("urls")).unwrap(),
+                format!("{proxy}https://github.com/{REPO}/releases/{path}/{asset}\n")
+            );
+        }
     }
 
     /// 换完之后，目录里不该剩下中转文件。

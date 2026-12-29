@@ -33,7 +33,7 @@ pub(super) const MENU: [&str; 13] = [
     "doctor     诊断（GitHub 连不上）",
     "dev        开发工具链（go、nodejs、pnpm、rust、uv、python）",
     "ai         AI 命令行（claude、codex、cursor、antigravity）",
-    "skills     技能仓库（同步 Gitee 上的那批）",
+    "skills     技能仓库（从 GitHub 同步）",
     "upgrade    升级 fundeploy 自己",
     "list       列出能管的东西",
     "about      这是什么、谁做的",
