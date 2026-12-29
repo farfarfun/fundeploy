@@ -30,6 +30,7 @@ pub mod config;
 pub mod daemon;
 pub mod frp;
 pub mod funclash;
+pub mod funfleet;
 pub mod funmill;
 pub mod hapi;
 pub mod paperclip;

@@ -134,7 +134,7 @@ impl DaemonSpec {
     pub fn data_dir(&self) -> PathBuf {
         self.home.join("data")
     }
-    fn pid_file(&self, p: &Proc) -> PathBuf {
+    pub(super) fn pid_file(&self, p: &Proc) -> PathBuf {
         self.home.join("run").join(format!("{}.pid", p.key))
     }
     fn log_file(&self, p: &Proc) -> PathBuf {
@@ -142,7 +142,7 @@ impl DaemonSpec {
     }
     /// 装进去的是哪个版本。上游二进制的 `--version` 未必和 release tag 对得上，
     /// 自己记一笔最靠得住。
-    fn version_file(&self) -> PathBuf {
+    pub(super) fn version_file(&self) -> PathBuf {
         self.home.join("version")
     }
 
@@ -176,6 +176,16 @@ pub trait Daemon {
     fn spec(&self) -> &DaemonSpec;
 
     // ------------------------------------------------------------ 钩子
+
+    /// 在下载和修改本地目录前核对安装条件。
+    fn prepare_install(&self, _version: Option<&str>) -> Result<()> {
+        Ok(())
+    }
+
+    /// 启动时才读取凭据，菜单和状态查询不需要加载密钥。
+    fn process_env(&self, p: &Proc) -> Result<Vec<cmd::EnvEdit>> {
+        Ok(p.env.clone())
+    }
 
     /// 启动前要就位的东西（配置文件、数据目录、密钥）。
     fn ensure_config(&self) -> Result<()> {
@@ -230,6 +240,7 @@ pub trait Daemon {
     fn install(&self, version: Option<&str>) -> Result<()> {
         let spec = self.spec();
         spec.validate()?;
+        self.prepare_install(version)?;
         let src = &spec.source;
         let plat = Platform::current()?;
         download::hint_mirror();
@@ -415,6 +426,7 @@ pub trait Daemon {
             .split_last()
             .ok_or_else(|| anyhow!("服务 {} 没有进程", spec.name))?;
 
+        let env = self.process_env(last)?;
         let mut started: Vec<&Proc> = Vec::new();
         let mut result = Ok(());
         for p in rest {
@@ -435,7 +447,7 @@ pub trait Daemon {
             // 前台子进程和自己在同一个进程组里，Ctrl+C 两边都收到。自己要是按默认
             // 行为当场死掉，就没机会回来停上面那些后台进程了。
             let guard = proc::SignalGuard::install();
-            let code = cmd::spawn_status_in(&argv, &last.env, Some(&last.cwd));
+            let code = cmd::spawn_status_in(&argv, &env, Some(&last.cwd));
             drop(guard);
 
             result = match code {
@@ -669,7 +681,7 @@ pub trait Daemon {
 
         let log = spec.log_file(p);
         let argv = self.argv(p)?;
-        let mut env = p.env.clone();
+        let mut env = self.process_env(p)?;
         env.push((
             "FUNDEPLOY_SERVICE_PID_FILE".into(),
             Some(spec.pid_file(p).display().to_string()),
