@@ -509,6 +509,11 @@ fn action_labels(standard: Vec<String>, extras: &[Extra]) -> Vec<String> {
 }
 
 pub(super) fn pick_and_run(svc: &dyn Service) -> Result<()> {
+    if svc.name() == "frp" {
+        return submenu(service::frp::choose_role, |role| {
+            pick_and_run(role.as_ref())
+        });
+    }
     if !ui::interactive() {
         bail!(no_action_hint(svc.name(), "service", svc.extras()));
     }

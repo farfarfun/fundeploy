@@ -200,10 +200,6 @@ impl Service for Hapi {
     fn extras(&self) -> &'static [Extra] {
         &[
             Extra {
-                name: "config",
-                about: "配置 Master 或 Runner",
-            },
-            Extra {
                 name: "master",
                 about: "管理网页端、端口、地址和访问令牌",
             },
@@ -213,24 +209,28 @@ impl Service for Hapi {
             },
         ]
     }
+    fn configure(&self, args: &[String]) -> Result<()> {
+        let (role, rest) = match args.split_first() {
+            Some((s, rest)) if s == "master" => (Role::Master, rest),
+            Some((s, rest)) if s == "runner" => (Role::Runner, rest),
+            Some((flag, [])) if flag == "--show" => {
+                Instance::new(Role::Master).configure(args)?;
+                return Instance::new(Role::Runner).configure(args);
+            }
+            None => (Role::choose()?, args),
+            _ => {
+                ui::info("fundeploy service hapi config [master|runner] [--show]，分角色参数见 master config --help 或 runner config --help");
+                ensure!(
+                    matches!(args, [arg] if arg=="-h" || arg=="--help"),
+                    "请指定 master 或 runner"
+                );
+                return Ok(());
+            }
+        };
+        Instance::new(role).configure(rest)
+    }
     fn extra(&self, name: &str, args: &[String]) -> Result<()> {
         match name {
-            "config" => {
-                let (role, rest) = match args.split_first() {
-                    Some((s, rest)) if s == "master" => (Role::Master, rest),
-                    Some((s, rest)) if s == "runner" => (Role::Runner, rest),
-                    None => (Role::choose()?, args),
-                    _ => {
-                        ui::info("fundeploy service hapi config [master|runner]，分角色参数见 master config --help 或 runner config --help");
-                        ensure!(
-                            matches!(args, [arg] if arg=="-h" || arg=="--help"),
-                            "请指定 master 或 runner"
-                        );
-                        return Ok(());
-                    }
-                };
-                Instance::new(role).configure(rest)
-            }
             "master" => Instance::new(Role::Master).dispatch(args),
             "runner" => Instance::new(Role::Runner).dispatch(args),
             _ => anyhow::bail!("未知动作 {name}"),

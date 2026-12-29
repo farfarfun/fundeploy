@@ -12,12 +12,12 @@ use toml_edit::{value, ArrayOfTables, DocumentMut, Item, Table};
 
 use super::config;
 use super::daemon::{Daemon, DaemonSpec, Github, Proc};
-use super::Extra;
+use super::{daemon, Service};
 use crate::common::{cmd, env};
 use crate::ui;
 
 const LOCAL: &str = "127.0.0.1";
-const DEFAULT_PORT: u16 = 7000;
+const DEFAULT_PORT: u16 = 8700;
 
 pub struct Frp {
     spec: DaemonSpec,
@@ -36,6 +36,84 @@ pub fn server() -> Frp {
 
 pub fn client() -> Frp {
     Frp::new("frpc", false)
+}
+
+pub struct Group;
+
+pub(crate) fn choose_role() -> Result<Box<dyn Service>> {
+    ensure!(ui::interactive(), "请指定 FRP 角色，例如 fundeploy service frp client config 或 fundeploy service frp server config");
+    let choices = ["client  客户端（frpc）", "server  服务端（frps）"];
+    let selected = inquire::Select::new("服务 › frp › 选择角色", choices.to_vec()).prompt()?;
+    Ok(daemon::boxed(if selected == choices[0] {
+        client()
+    } else {
+        server()
+    }))
+}
+
+impl Service for Group {
+    fn name(&self) -> &str {
+        "frp"
+    }
+    fn summary(&self) -> &str {
+        "FRP · client 客户端（frpc） / server 服务端（frps）"
+    }
+    fn ports(&self) -> Vec<u16> {
+        let server = server();
+        // 未配置时只在列表展示默认端口，避免 stop 误清理其他进程。
+        if matches!(server.path().try_exists(), Ok(false)) {
+            return vec![DEFAULT_PORT];
+        }
+        daemon::boxed(server).ports()
+    }
+    fn configure(&self, args: &[String]) -> Result<()> {
+        match args.split_first() {
+            Some((flag, [])) if flag == "--show" => {
+                client().configure(args)?;
+                server().configure(args)
+            }
+            None => choose_role()?.configure(&[]),
+            Some((role, rest)) if matches!(role.as_str(), "client" | "frpc") => {
+                client().configure(rest)
+            }
+            Some((role, rest)) if matches!(role.as_str(), "server" | "frps") => {
+                server().configure(rest)
+            }
+            Some((flag, [])) if matches!(flag.as_str(), "-h" | "--help") => {
+                ui::info("fundeploy service frp config [client|server] [--show]，用 config client --help 或 config server --help 查看各端参数");
+                Ok(())
+            }
+            _ => anyhow::bail!("请指定客户端 client 或服务端 server"),
+        }
+    }
+    fn install(&self, version: Option<&str>) -> Result<()> {
+        choose_role()?.install(version)
+    }
+    fn upgrade(&self) -> Result<()> {
+        choose_role()?.upgrade()
+    }
+    fn rollback(&self, version: &str) -> Result<()> {
+        choose_role()?.rollback(version)
+    }
+    fn start(&self) -> Result<()> {
+        choose_role()?.start()
+    }
+    fn run(&self) -> Result<()> {
+        choose_role()?.run()
+    }
+    fn stop(&self) -> Result<()> {
+        choose_role()?.stop()
+    }
+    fn restart(&self) -> Result<()> {
+        choose_role()?.restart()
+    }
+    fn status(&self) -> Result<()> {
+        daemon::boxed(client()).status()?;
+        daemon::boxed(server()).status()
+    }
+    fn uninstall(&self) -> Result<()> {
+        choose_role()?.uninstall()
+    }
 }
 
 fn read_config(path: &Path) -> Result<DocumentMut> {
@@ -99,7 +177,7 @@ fn validate(doc: &DocumentMut, server: bool) -> Result<(&str, u16)> {
 
 #[derive(Parser)]
 #[command(
-    bin_name = "fundeploy service frps config",
+    bin_name = "fundeploy service frp server config",
     about = "配置服务端。令牌从 FRP_TOKEN 或交互输入读取"
 )]
 struct ServerArgs {
@@ -116,7 +194,7 @@ struct ServerArgs {
 
 #[derive(Parser)]
 #[command(
-    bin_name = "fundeploy service frpc config",
+    bin_name = "fundeploy service frp client config",
     about = "配置客户端和 TCP 映射。令牌从 FRP_TOKEN 或交互输入读取"
 )]
 struct ClientArgs {
@@ -126,6 +204,12 @@ struct ClientArgs {
     /// frps 的监听端口
     #[arg(long)]
     server_port: Option<NonZeroU16>,
+    /// 首次连接失败时退出，设为 false 会持续重试
+    #[arg(long)]
+    login_fail_exit: Option<bool>,
+    /// 按名称删除一条 TCP 映射
+    #[arg(long, conflicts_with = "name")]
+    remove: Option<String>,
     /// 新增或更新同名 TCP 映射
     #[arg(long, requires_all=["local_port", "remote_port"])]
     name: Option<String>,
@@ -140,21 +224,94 @@ struct ClientArgs {
     remote_port: Option<NonZeroU16>,
 }
 
+fn display_value(item: Option<&Item>) -> String {
+    let Some(item) = item else {
+        return String::new();
+    };
+    item.as_str()
+        .map(str::to_owned)
+        .or_else(|| item.as_integer().map(|n| n.to_string()))
+        .or_else(|| item.as_bool().map(|b| b.to_string()))
+        .unwrap_or_default()
+}
+
 fn prompt_port(doc: &DocumentMut, key: &str, prompt: &str) -> Result<NonZeroU16> {
     let port = doc
         .get(key)
         .and_then(Item::as_integer)
         .unwrap_or(DEFAULT_PORT.into());
-    Ok(ui::input(prompt, &port.to_string())?.parse()?)
+    Ok(config::input(prompt, &port.to_string())?.parse()?)
+}
+
+fn prompt_proxy(doc: &DocumentMut, opts: &mut ClientArgs) -> Result<()> {
+    let mut choices = vec!["保留现有映射".to_string(), "新增 TCP 映射".to_string()];
+    let proxies: Vec<_> = doc
+        .get("proxies")
+        .and_then(Item::as_array_of_tables)
+        .into_iter()
+        .flatten()
+        .filter(|p| p.get("type").and_then(Item::as_str) == Some("tcp"))
+        .collect();
+    for proxy in &proxies {
+        let name = proxy
+            .get("name")
+            .and_then(Item::as_str)
+            .context("TCP 映射缺少名称")?;
+        choices.push(format!("编辑或删除 {name}"));
+    }
+    let index = inquire::Select::new("TCP 映射", choices)
+        .raw_prompt()?
+        .index;
+    if index == 0 {
+        return Ok(());
+    }
+    let mut ip = LOCAL;
+    let mut local = String::new();
+    let mut remote = String::new();
+    if index == 1 {
+        let name = config::input("新映射名称", "")?;
+        ensure!(
+            !proxies.iter().any(|p| p["name"].as_str() == Some(&name)),
+            "同名映射已存在，请选择编辑"
+        );
+        opts.name = Some(name);
+    } else {
+        let proxy = proxies[index - 2];
+        let name = proxy["name"]
+            .as_str()
+            .context("TCP 映射缺少名称")?
+            .to_string();
+        if inquire::Confirm::new(&format!("删除映射 {name}？选否继续编辑"))
+            .with_default(false)
+            .prompt()?
+        {
+            opts.remove = Some(name);
+            return Ok(());
+        }
+        opts.name = Some(name);
+        ip = proxy.get("localIP").and_then(Item::as_str).unwrap_or(LOCAL);
+        local = proxy
+            .get("localPort")
+            .and_then(Item::as_integer)
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        remote = proxy
+            .get("remotePort")
+            .and_then(Item::as_integer)
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+    }
+    opts.local_ip = Some(config::input("本地 IP", ip)?.parse()?);
+    opts.local_port = Some(config::input("本地端口", &local)?.parse()?);
+    opts.remote_port = Some(config::input("远端端口", &remote)?.parse()?);
+    Ok(())
 }
 
 fn set_proxy(doc: &mut DocumentMut, args: &ClientArgs) -> Result<()> {
-    let Some(name) = &args.name else {
+    let Some(name) = args.name.as_ref().or(args.remove.as_ref()) else {
         return Ok(());
     };
     ensure!(!name.trim().is_empty(), "映射名称不能为空");
-    let local = args.local_port.context("缺少本地端口")?;
-    let remote = args.remote_port.context("缺少远端端口")?;
     if !doc.contains_key("proxies") {
         doc["proxies"] = Item::ArrayOfTables(ArrayOfTables::new());
     }
@@ -170,13 +327,22 @@ fn set_proxy(doc: &mut DocumentMut, args: &ClientArgs) -> Result<()> {
                 "不能覆盖同名的非 TCP 映射"
             );
             index = Some(i);
-        } else if proxy.get("type").and_then(Item::as_str) == Some("tcp") {
+        } else if args.remote_port.is_some()
+            && proxy.get("type").and_then(Item::as_str) == Some("tcp")
+        {
             ensure!(
-                proxy.get("remotePort").and_then(Item::as_integer) != Some(remote.get().into()),
+                proxy.get("remotePort").and_then(Item::as_integer)
+                    != args.remote_port.map(|p| i64::from(p.get())),
                 "远端端口已用于其他 TCP 映射"
             );
         }
     }
+    if args.remove.is_some() {
+        proxies.remove(index.context("找不到要删除的 TCP 映射")?);
+        return Ok(());
+    }
+    let local = args.local_port.context("缺少本地端口")?;
+    let remote = args.remote_port.context("缺少远端端口")?;
     let i = index.unwrap_or_else(|| {
         let mut proxy = Table::new();
         proxy["name"] = value(name.as_str());
@@ -308,15 +474,54 @@ impl Frp {
         Ok(())
     }
 
-    fn configure(&self, args: &[String]) -> Result<()> {
+    fn preview(&self, doc: &DocumentMut, exists: bool) {
+        if !exists {
+            ui::hint("首次配置，以下为初始值");
+        }
+        let fields = if self.server {
+            &["bindAddr", "bindPort", "proxyBindAddr"]
+        } else {
+            &["serverAddr", "serverPort", "loginFailExit"]
+        };
+        for key in fields {
+            config::field(key, &display_value(doc.get(key)));
+        }
+        config::masked("auth.token", exists && token(doc).is_some());
+        if !self.server {
+            let mut count = 0;
+            for proxy in doc
+                .get("proxies")
+                .and_then(Item::as_array_of_tables)
+                .into_iter()
+                .flatten()
+            {
+                if proxy.get("type").and_then(Item::as_str) == Some("tcp") {
+                    let [name, ip, local, remote] = ["name", "localIP", "localPort", "remotePort"]
+                        .map(|k| display_value(proxy.get(k)));
+                    config::field("TCP 映射", &format!("{name}  {ip}:{local} → {remote}"));
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                config::field("TCP 映射", "");
+            }
+        }
+    }
+
+    fn edit_config(&self, args: &[String]) -> Result<()> {
         let path = self.path();
         self.spec.validate()?;
+        config::preview(&[&path])?;
         let exists = path.try_exists()?;
         let mut doc = if exists {
             read_config(&path)?
         } else {
             self.initial()?
         };
+        self.preview(&doc, exists);
+        if matches!(args, [arg] if arg == "--show") {
+            return Ok(());
+        }
         let interactive = args.is_empty() && ui::interactive();
         let argv = std::iter::once("config").chain(args.iter().map(String::as_str));
         let mut new_remote = false;
@@ -324,13 +529,13 @@ impl Frp {
             let mut opts = ServerArgs::try_parse_from(argv)?;
             if interactive {
                 let addr = doc.get("bindAddr").and_then(Item::as_str).unwrap_or(LOCAL);
-                opts.bind_addr = Some(ui::input("客户端连接的监听 IP", addr)?.parse()?);
+                opts.bind_addr = Some(config::input("客户端连接的监听 IP", addr)?.parse()?);
                 opts.bind_port = Some(prompt_port(&doc, "bindPort", "监听端口")?);
                 let proxy_addr = doc
                     .get("proxyBindAddr")
                     .and_then(Item::as_str)
                     .unwrap_or(LOCAL);
-                opts.proxy_bind_addr = Some(ui::input("代理端口监听 IP", proxy_addr)?.parse()?);
+                opts.proxy_bind_addr = Some(config::input("代理端口监听 IP", proxy_addr)?.parse()?);
             }
             if let Some(ip) = opts.bind_addr {
                 doc["bindAddr"] = value(ip.to_string());
@@ -348,15 +553,18 @@ impl Frp {
                 .and_then(Item::as_str)
                 .unwrap_or(LOCAL);
             if interactive {
-                opts.server_addr = Some(ui::input("frps 地址", host)?);
+                opts.server_addr = Some(config::input("frps 地址", host)?);
                 opts.server_port = Some(prompt_port(&doc, "serverPort", "frps 端口")?);
-                let name = ui::input("新增或更新的 TCP 映射名（留空跳过）", "")?;
-                if !name.is_empty() {
-                    opts.name = Some(name);
-                    opts.local_ip = Some(ui::input("本地 IP", LOCAL)?.parse()?);
-                    opts.local_port = Some(ui::input("本地端口", "")?.parse()?);
-                    opts.remote_port = Some(ui::input("远端端口", "")?.parse()?);
-                }
+                opts.login_fail_exit = Some(
+                    inquire::Confirm::new("首次连接失败时退出？选否会持续重试")
+                        .with_default(
+                            doc.get("loginFailExit")
+                                .and_then(Item::as_bool)
+                                .unwrap_or(true),
+                        )
+                        .prompt()?,
+                );
+                prompt_proxy(&doc, &mut opts)?;
             }
             if let Some(addr) = &opts.server_addr {
                 new_remote = addr != host && addr != LOCAL && addr != "::1" && addr != "localhost";
@@ -365,12 +573,17 @@ impl Frp {
             if let Some(port) = opts.server_port {
                 doc["serverPort"] = value(i64::from(port.get()));
             }
+            if let Some(exit) = opts.login_fail_exit {
+                doc["loginFailExit"] = value(exit);
+            }
             set_proxy(&mut doc, &opts)?;
         }
         let mut secret = env::opt("FRP_TOKEN");
         if interactive && secret.is_none() {
             let input = ui::password(if new_remote {
                 "新服务器的共享令牌"
+            } else if !exists {
+                "共享令牌（回车沿用本机配对令牌或随机生成）"
             } else {
                 "共享令牌（留空保留）"
             })?;
@@ -408,8 +621,8 @@ impl Frp {
         }
         ui::ok(format!("配置已保存到 {}", path.display()));
         ui::hint(format!(
-            "启动或重启后生效：fundeploy service {} restart",
-            self.spec.name
+            "启动或重启后生效：fundeploy service frp {} restart",
+            if self.server { "server" } else { "client" }
         ));
         Ok(())
     }
@@ -440,9 +653,9 @@ impl Daemon for Frp {
         }
         self.ensure_config()?;
         ui::hint(format!(
-            "配置文件 {}，修改请运行 fundeploy service {} config",
+            "配置文件 {}，修改请运行 fundeploy service frp {} config",
             path.display(),
-            self.spec.name
+            if self.server { "server" } else { "client" }
         ));
         Ok(())
     }
@@ -465,25 +678,19 @@ impl Daemon for Frp {
         Ok(())
     }
 
-    fn extras(&self) -> &'static [Extra] {
-        &[Extra {
-            name: "config",
-            about: "配置连接、认证与端口",
-        }]
-    }
-
-    fn extra(&self, name: &str, args: &[String]) -> Result<()> {
-        ensure!(name == "config", "未知动作 {name}");
+    fn configure(&self, args: &[String]) -> Result<()> {
         if matches!(args, [arg] if arg == "--help" || arg == "-h") {
-            let mut command = if self.server {
+            let command = if self.server {
                 ServerArgs::command()
             } else {
                 ClientArgs::command()
             };
-            command.print_help()?;
+            command
+                .after_help("--show  仅查看当前配置，凭据打码")
+                .print_help()?;
             return Ok(());
         }
-        self.configure(args)
+        self.edit_config(args)
     }
 }
 

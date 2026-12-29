@@ -28,6 +28,10 @@ fn check(cmd: &mut Command, success: bool) -> String {
 fn local_defaults_share_a_private_token_and_only_frps_listens() {
     let home = tempfile::tempdir().unwrap();
     let home = home.path();
+    let list = check(&mut service(home, &[]), true);
+    assert!(list
+        .lines()
+        .any(|line| line.split_whitespace().take(2).eq(["frp", "8700"])));
     let config = |name| {
         check(&mut service(home, &[name, "config"]), true);
         let data = home.join(format!(".farfarfun/{name}/data"));
@@ -49,16 +53,16 @@ fn local_defaults_share_a_private_token_and_only_frps_listens() {
     let client = config("frpc");
     assert_eq!(server["bindAddr"].as_str(), Some("127.0.0.1"));
     assert_eq!(server["proxyBindAddr"].as_str(), Some("127.0.0.1"));
-    assert_eq!(server["bindPort"].as_integer(), Some(7000));
+    assert_eq!(server["bindPort"].as_integer(), Some(8700));
     assert_eq!(client["serverAddr"].as_str(), Some("127.0.0.1"));
-    assert_eq!(client["serverPort"].as_integer(), Some(7000));
+    assert_eq!(client["serverPort"].as_integer(), Some(8700));
     assert!(!client.contains_key("proxies"));
     let token = server["auth"]["token"].as_str().unwrap();
     assert_eq!(token.len(), 64);
     assert_eq!(client["auth"]["token"].as_str(), Some(token));
 
     check(
-        &mut service(home, &["frps", "config", "--bind-port", "17000"]),
+        &mut service(home, &["frp", "server", "config", "--bind-port", "17000"]),
         true,
     );
     let list = check(&mut service(home, &[]), true);
@@ -67,11 +71,21 @@ fn local_defaults_share_a_private_token_and_only_frps_listens() {
             .find(|s| s.trim_start().starts_with(name))
             .unwrap()
     };
-    assert!(line("frps").contains("17000"));
-    assert!(!line("frpc").contains("7000"));
-    let status = check(&mut service(home, &["frpc", "status"]), true);
-    assert!(status.contains("127.0.0.1:7000"));
+    assert!(line("frp").contains("17000"));
+    assert!(line("frp").contains("frpc") && line("frp").contains("frps"));
+    assert_eq!(
+        list.lines()
+            .filter(|s| s.trim_start().starts_with("frp"))
+            .count(),
+        1
+    );
+    let status = check(&mut service(home, &["frp", "client", "status"]), true);
+    assert!(status.contains("127.0.0.1:8700"));
     assert!(!status.contains(token));
+    let both = check(&mut service(home, &["frp", "status"]), true);
+    assert!(both.contains("frpc.toml") && both.contains("frps.toml"));
+    let err = check(&mut service(home, &["frp", "stop"]), false);
+    assert!(err.contains("请指定 FRP 角色"));
     fs::remove_file(home.join(".farfarfun/frpc/data/frpc.toml")).unwrap();
     let client = config("frpc");
     assert_eq!(client["serverPort"].as_integer(), Some(17000));
@@ -126,7 +140,38 @@ fn mapping_edits_preserve_other_entries_and_reject_conflicts() {
         &mut service(home, &["frpc", "config", "--local-port", "80"]),
         false,
     );
-    assert_eq!(fs::read_to_string(path).unwrap(), saved);
+    let remove = |name| service(home, &["frp", "config", "client", "--remove", name]);
+    check(&mut remove("other"), false);
+    check(&mut remove("missing"), false);
+    check(map("demo", "80", "18819").args(["--remove", "demo"]), false);
+    assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+    check(remove("demo").args(["--login-fail-exit", "false"]), true);
+    let doc: DocumentMut = fs::read_to_string(path).unwrap().parse().unwrap();
+    assert_eq!(doc["loginFailExit"].as_bool(), Some(false));
+    let proxies = doc["proxies"].as_array_of_tables().unwrap();
+    assert_eq!(proxies.len(), 1);
+    assert_eq!(proxies.get(0).unwrap()["name"].as_str(), Some("other"));
+}
+
+#[test]
+fn config_routes_to_the_selected_role() {
+    let home = tempfile::tempdir().unwrap();
+    let config = |args: &[&str]| {
+        let mut cmd = service(home.path(), &["frp", "config"]);
+        cmd.args(args);
+        cmd
+    };
+    assert!(check(&mut config(&[]), false).contains("请指定 FRP 角色"));
+    assert!(check(&mut config(&["--help"]), true).contains("client|server"));
+    assert!(check(&mut config(&["client", "--help"]), true).contains("--remove"));
+    assert!(check(&mut config(&["server", "--help"]), true).contains("--bind-port"));
+    check(&mut config(&["server", "--bind-port", "18700"]), true);
+    check(&mut config(&["client"]), true);
+    let doc: DocumentMut = fs::read_to_string(home.path().join(".farfarfun/frpc/data/frpc.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(doc["serverPort"].as_integer(), Some(18700));
 }
 
 #[test]

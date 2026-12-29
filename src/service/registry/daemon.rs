@@ -17,7 +17,7 @@ pub struct NewApi {
     spec: DaemonSpec,
 }
 
-pub(super) fn new_api() -> NewApi {
+pub(in crate::service) fn new_api() -> NewApi {
     let home = env_opt("NEW_API_SERVICE_HOME")
         .map(|s| expand_tilde(&s))
         .unwrap_or_else(|| home().join("opt/new-api"));
@@ -118,12 +118,17 @@ fn parse_env_rhs(raw: &str) -> String {
 // ---------------------------------------------------------------- code-server
 
 pub(super) fn code_server() -> DaemonSpec {
+    let saved = crate::service::settings::Settings::load("code-server");
     let workspace = home();
     let home = env_opt("CODE_SERVER_SERVICE_HOME")
         .map(|s| expand_tilde(&s))
         .unwrap_or_else(|| workspace.join("opt/code-server"));
-    let host = env_str("CODE_SERVER_HOST", "127.0.0.1");
-    let port = env_port("CODE_SERVER_PORT", 8803);
+    let host = saved.text("CODE_SERVER_HOST", "127.0.0.1");
+    let port = saved.port("CODE_SERVER_PORT", 8803);
+    let bind_addr = match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => std::net::SocketAddr::new(ip, port).to_string(),
+        Err(_) => format!("{host}:{port}"),
+    };
 
     let asset = |tag: &str, p: Platform| {
         let ver = tag.trim_start_matches(['v', 'V']);
@@ -143,9 +148,9 @@ pub(super) fn code_server() -> DaemonSpec {
         port,
         workspace,
     )
-    .args(vec!["--bind-addr".into(), format!("{host}:{port}")]);
+    .args(vec!["--bind-addr".into(), bind_addr]);
     // 走环境变量而不是命令行：/proc/<pid>/cmdline 是全机可读的。
-    if let Some(pw) = env_opt("PASSWORD") {
+    if let Some(pw) = saved.opt("PASSWORD") {
         proc = proc.env("PASSWORD", pw);
     }
 
@@ -174,7 +179,7 @@ pub struct Sub2Api {
     spec: DaemonSpec,
 }
 
-pub(super) fn sub2api() -> Sub2Api {
+pub(in crate::service) fn sub2api() -> Sub2Api {
     let home = env_opt("SUB2API_SERVICE_HOME")
         .map(|s| expand_tilde(&s))
         .unwrap_or_else(|| home().join("opt/sub2api"));
@@ -200,7 +205,7 @@ pub(super) fn sub2api() -> Sub2Api {
 
     // 归档里是 sub2api + deploy/ 平铺在根上，没有壳要剥；在 app/ 下跑，
     // 上游才找得到同级的 deploy/。
-    let proc = Proc::new("main", "sub2api", "sub2api", &host, port, home.join("app"))
+    let mut proc = Proc::new("main", "sub2api", "sub2api", &host, port, home.join("app"))
         .env("DATA_DIR", data.to_string_lossy().into_owned())
         .env("SERVER_HOST", &host)
         .env("SERVER_PORT", port.to_string())
@@ -208,6 +213,13 @@ pub(super) fn sub2api() -> Sub2Api {
         .env("SIMPLE_MODE_CONFIRM", "true")
         .env("GIN_MODE", "release");
 
+    for key in crate::service::settings::sub2api_keys() {
+        if env_opt(key).is_none() {
+            if let Some(value) = env_file_value(&env_file, key) {
+                proc = proc.env(key, value);
+            }
+        }
+    }
     let spec = DaemonSpec::new(
         "sub2api",
         "sub2api 订阅转 API",
@@ -323,6 +335,15 @@ mod tests {
         for (os, arch, want) in cases {
             assert_eq!((s.source.asset)("v0.12.6", Platform { os, arch }), want);
         }
+    }
+
+    #[test]
+    fn code_server_监听_ipv6_时保留通配地址并加方括号() {
+        let _env = crate::common::env::test_env::EnvGuard::set(&[
+            ("CODE_SERVER_HOST", Some("::")),
+            ("CODE_SERVER_PORT", Some("18803")),
+        ]);
+        assert_eq!(code_server().procs[0].args, ["--bind-addr", "[::]:18803"]);
     }
 
     #[test]

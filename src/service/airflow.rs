@@ -83,6 +83,7 @@ pub struct Airflow {
 
 impl Airflow {
     pub fn from_env() -> Self {
+        let saved = super::settings::Settings::load("airflow");
         let home = env::opt("AIRFLOW_HOME")
             .map(|v| env::expand_tilde(&v))
             .unwrap_or_else(|| env::home().join("opt/airflow"));
@@ -91,8 +92,8 @@ impl Airflow {
         // 明明 export 了 AIRFLOW__API__PORT，我们却守着另一个端口等它监听。
         let port = env::opt(PORT_VAR)
             .and_then(|v| v.parse::<u16>().ok())
-            .unwrap_or_else(|| env::port("AIRFLOW_PORT", DEFAULT_PORT));
-        let host = env::opt(HOST_VAR).unwrap_or_else(|| env::str_or("AIRFLOW_HOST", "127.0.0.1"));
+            .unwrap_or_else(|| saved.port("AIRFLOW_PORT", DEFAULT_PORT));
+        let host = env::opt(HOST_VAR).unwrap_or_else(|| saved.text("AIRFLOW_HOST", "127.0.0.1"));
         let version = env::str_or("AIRFLOW_VERSION", DEFAULT_VERSION);
 
         let standalone = Proc::new("standalone", "Airflow standalone", "airflow", home.clone())
@@ -109,7 +110,7 @@ impl Airflow {
             // 免得一个 DAG 把机器打满。
             .env(
                 "AIRFLOW__CORE__PARALLELISM",
-                env::str_or("AIRFLOW__CORE__PARALLELISM", "4"),
+                saved.text("AIRFLOW__CORE__PARALLELISM", "4"),
             )
             .env(
                 "AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG",
@@ -121,7 +122,7 @@ impl Airflow {
             )
             .env(
                 "AIRFLOW__API__WORKERS",
-                env::str_or("AIRFLOW__API__WORKERS", "2"),
+                saved.text("AIRFLOW__API__WORKERS", "2"),
             );
 
         let spec = VenvSpec::new(
@@ -337,10 +338,11 @@ impl Venv for Airflow {
 
         // 三个都给齐才建。少一个就当没打算在安装阶段建用户——这时候半自动地去问，
         // 会把一次无人值守的安装卡在提示符上。
+        let saved = super::settings::Settings::load("airflow");
         if let (Some(user), Some(pass), Some(mail)) = (
-            env::opt("AIRFLOW_ADMIN_USER"),
-            env::opt("AIRFLOW_ADMIN_PASSWORD"),
-            env::opt("AIRFLOW_ADMIN_EMAIL"),
+            saved.opt("AIRFLOW_ADMIN_USER"),
+            saved.opt("AIRFLOW_ADMIN_PASSWORD"),
+            saved.opt("AIRFLOW_ADMIN_EMAIL"),
         ) {
             self.require_fab()?;
             ui::step(format!("创建管理员 {user}"));

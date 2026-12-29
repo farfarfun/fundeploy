@@ -29,13 +29,22 @@ impl Output {
     }
 }
 
-/// 把 argv 拼成可以直接粘回终端复跑的字符串，用于报错。
+/// 报错时保留可复跑的参数，但不能回显 Airflow 的管理员口令。
 ///
 /// 操作者看到「某条命令失败」之后第一件事就是自己跑一遍看完整输出，所以报错里
 /// 那条命令必须是可直接粘贴执行的——带空格的参数要正确引起来。
 fn render(argv: &[String]) -> String {
+    let mut password = false;
     argv.iter()
         .map(|a| {
+            if password {
+                password = false;
+                return "'******'".to_owned();
+            }
+            password = a == "--password";
+            if a.starts_with("--password=") {
+                return "--password='******'".to_owned();
+            }
             if a.is_empty()
                 || a.contains([
                     ' ', '\t', '"', '\'', '$', '*', '?', '&', '|', ';', '\n', '(', ')', '<', '>',
@@ -604,6 +613,22 @@ mod tests {
         let err = run(["false"]).unwrap_err().to_string();
         assert!(err.contains("退出码 1"), "实际: {err}");
         assert!(err.contains("false"), "实际: {err}");
+    }
+
+    #[test]
+    fn 命令失败时不回显口令() {
+        let err = run([
+            "false",
+            "--password",
+            "hidden1",
+            "--password=hidden2",
+            "--role",
+            "Admin",
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(!err.contains("hidden"));
+        assert!(err.contains("--role Admin"));
     }
 
     #[test]

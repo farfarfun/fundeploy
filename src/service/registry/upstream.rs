@@ -16,6 +16,7 @@ use crate::ui;
 // ---------------------------------------------------------------- farfarfun-web
 
 pub(super) fn farfarfun_web() -> ServiceSpec {
+    let saved = crate::service::settings::Settings::load("farfarfun-web");
     let frontend = Component::new(
         "frontend",
         "官网 farfarfun-web",
@@ -24,8 +25,8 @@ pub(super) fn farfarfun_web() -> ServiceSpec {
             cli: "farfarfun-web".into(),
             registry_scope: Some("@farfarfun".into()),
         },
-        &env_str("FARFARFUN_WEB_FRONTEND_HOST", "127.0.0.1"),
-        env_port("FARFARFUN_WEB_FRONTEND_PORT", 8800),
+        &saved.text("FARFARFUN_WEB_FRONTEND_HOST", "127.0.0.1"),
+        saved.port("FARFARFUN_WEB_FRONTEND_PORT", 8800),
     )
     .version(env_opt("FARFARFUN_WEB_FRONTEND_VERSION"))
     .cli_shape(server_subcommand_shape(vec![]));
@@ -36,9 +37,10 @@ pub(super) fn farfarfun_web() -> ServiceSpec {
 // ---------------------------------------------------------------- funfluid-web
 
 pub(super) fn funfluid_web() -> ServiceSpec {
+    let saved = crate::service::settings::Settings::load("funfluid");
     // 后端的子命令带一个 service 位置参数（gunicorn / celery / …），这里只管
     // gunicorn 那一个。
-    let service = env_str("FUNFLUID_WEB_BACKEND_SERVICE", "gunicorn");
+    let service = saved.text("FUNFLUID_WEB_BACKEND_SERVICE", "gunicorn");
 
     let backend = Component::new(
         "backend",
@@ -69,8 +71,8 @@ pub(super) fn funfluid_web() -> ServiceSpec {
             &env_str("FUNFLUID_WEB_FRONTEND_PACKAGE", "@farfarfun/funfluid-web"),
             "funfluid-web",
         ),
-        &env_str("FUNFLUID_WEB_FRONTEND_HOST", "127.0.0.1"),
-        env_port("FUNFLUID_WEB_FRONTEND_PORT", 8806),
+        &saved.text("FUNFLUID_WEB_FRONTEND_HOST", "127.0.0.1"),
+        saved.port("FUNFLUID_WEB_FRONTEND_PORT", 8806),
     )
     .version(env_opt("FUNFLUID_WEB_FRONTEND_VERSION"))
     .cli_shape(
@@ -94,6 +96,7 @@ pub(super) fn funfluid_web() -> ServiceSpec {
 // ---------------------------------------------------------------- funlesson-web
 
 pub(super) fn funlesson_web() -> ServiceSpec {
+    let saved = crate::service::settings::Settings::load("funlesson");
     let backend = Component::new(
         "backend",
         "后端 funlesson-api",
@@ -101,8 +104,8 @@ pub(super) fn funlesson_web() -> ServiceSpec {
             &env_str("FUNLESSON_WEB_BACKEND_PACKAGE", "funlesson-api"),
             "funlesson-api",
         ),
-        &env_str("FUNLESSON_WEB_BACKEND_HOST", "127.0.0.1"),
-        env_port("FUNLESSON_WEB_BACKEND_PORT", 18814),
+        &saved.text("FUNLESSON_WEB_BACKEND_HOST", "127.0.0.1"),
+        saved.port("FUNLESSON_WEB_BACKEND_PORT", 18814),
     )
     .version(env_opt("FUNLESSON_WEB_BACKEND_VERSION"))
     .cli_shape(server_subcommand_shape(vec![]));
@@ -114,10 +117,10 @@ pub(super) fn funlesson_web() -> ServiceSpec {
             &env_str("FUNLESSON_WEB_FRONTEND_PACKAGE", "funlesson-web"),
             "funlesson-web",
         ),
-        &env_str("FUNLESSON_WEB_FRONTEND_HOST", "127.0.0.1"),
+        &saved.text("FUNLESSON_WEB_FRONTEND_HOST", "127.0.0.1"),
         // 8812 让给 funmill——那边是上游写死的，这边只是本项目自己定的默认值。
         // 8813 也被 funmill 的编排后端占着，所以跳到 8814。
-        env_port("FUNLESSON_WEB_FRONTEND_PORT", 8814),
+        saved.port("FUNLESSON_WEB_FRONTEND_PORT", 8814),
     )
     .version(env_opt("FUNLESSON_WEB_FRONTEND_VERSION"))
     .cli_shape(server_subcommand_shape(args![
@@ -131,6 +134,7 @@ pub(super) fn funlesson_web() -> ServiceSpec {
 // ---------------------------------------------------------------- courseware
 
 pub(super) fn courseware() -> ServiceSpec {
+    let saved = crate::service::settings::Settings::load("courseware");
     // API 的 server 命令同时管理同步 Worker；Worker 没有单独的网络端口。
     let backend = Component::new(
         "backend",
@@ -139,8 +143,8 @@ pub(super) fn courseware() -> ServiceSpec {
             &env_str("COURSEWARE_BACKEND_PACKAGE", "courseware-api"),
             "courseware-api",
         ),
-        &env_str("COURSEWARE_BACKEND_HOST", "127.0.0.1"),
-        env_port("COURSEWARE_BACKEND_PORT", 8008),
+        &saved.text("COURSEWARE_BACKEND_HOST", "127.0.0.1"),
+        saved.port("COURSEWARE_BACKEND_PORT", 8008),
     )
     .version(env_opt("COURSEWARE_BACKEND_VERSION"))
     .cli_shape(server_subcommand_shape(vec![]));
@@ -151,8 +155,8 @@ pub(super) fn courseware() -> ServiceSpec {
             &env_str("COURSEWARE_FRONTEND_PACKAGE", "@farfarfun/courseware-web"),
             "courseware-web",
         ),
-        &env_str("COURSEWARE_FRONTEND_HOST", "127.0.0.1"),
-        env_port("COURSEWARE_FRONTEND_PORT", 8817),
+        &saved.text("COURSEWARE_FRONTEND_HOST", "127.0.0.1"),
+        saved.port("COURSEWARE_FRONTEND_PORT", 8817),
     )
     .version(env_opt("COURSEWARE_FRONTEND_VERSION"))
     .cli_shape(server_subcommand_shape(args![
@@ -161,12 +165,13 @@ pub(super) fn courseware() -> ServiceSpec {
     ]));
     ServiceSpec::new("courseware", "交互课程平台", vec![backend, frontend])
         .entry("frontend")
-        .note("首次安装：courseware-api init，配置 PostgreSQL 后再次 init，再创建管理员。前端默认 8817；已有 8814/frpc 入口用 COURSEWARE_FRONTEND_PORT=8814 保持不变，并同步 CW_PUBLIC_ORIGIN。")
+        .note("首次安装请先执行 fundeploy service courseware config，再运行 courseware-api init 并创建管理员。前端默认 8817；已有 8814/frpc 入口用 COURSEWARE_FRONTEND_PORT=8814 保持不变，并同步 CW_PUBLIC_ORIGIN。")
 }
 
 // ---------------------------------------------------------------- fungame-web
 
 pub(super) fn fungame_web() -> ServiceSpec {
+    let saved = crate::service::settings::Settings::load("fungame");
     let backend = Component::new(
         "backend",
         "后端 fungame-api",
@@ -174,8 +179,8 @@ pub(super) fn fungame_web() -> ServiceSpec {
             &env_str("FUNGAME_WEB_BACKEND_PACKAGE", "fungame-api"),
             "fungame-api",
         ),
-        &env_str("FUNGAME_WEB_BACKEND_HOST", "127.0.0.1"),
-        env_port("FUNGAME_WEB_BACKEND_PORT", 8809),
+        &saved.text("FUNGAME_WEB_BACKEND_HOST", "127.0.0.1"),
+        saved.port("FUNGAME_WEB_BACKEND_PORT", 8809),
     )
     .version(env_opt("FUNGAME_WEB_BACKEND_VERSION"))
     .cli_shape(server_subcommand_shape(vec![]));
@@ -195,8 +200,8 @@ pub(super) fn fungame_web() -> ServiceSpec {
             &env_str("FUNGAME_WEB_ADMIN_PACKAGE", "@farfarfun/fungame-admin"),
             "fungame-admin",
         ),
-        &env_str("FUNGAME_WEB_ADMIN_HOST", "127.0.0.1"),
-        env_port("FUNGAME_WEB_ADMIN_PORT", 8807),
+        &saved.text("FUNGAME_WEB_ADMIN_HOST", "127.0.0.1"),
+        saved.port("FUNGAME_WEB_ADMIN_PORT", 8807),
     )
     .version(env_opt("FUNGAME_WEB_ADMIN_VERSION"))
     .cli_shape(server_subcommand_shape(upstream.clone()));
@@ -208,8 +213,8 @@ pub(super) fn fungame_web() -> ServiceSpec {
             &env_str("FUNGAME_WEB_CLIENT_PACKAGE", "@farfarfun/fungame-web"),
             "fungame-web",
         ),
-        &env_str("FUNGAME_WEB_CLIENT_HOST", "127.0.0.1"),
-        env_port("FUNGAME_WEB_CLIENT_PORT", 8808),
+        &saved.text("FUNGAME_WEB_CLIENT_HOST", "127.0.0.1"),
+        saved.port("FUNGAME_WEB_CLIENT_PORT", 8808),
     )
     .version(env_opt("FUNGAME_WEB_CLIENT_VERSION"))
     .cli_shape(server_subcommand_shape(upstream));
@@ -226,8 +231,9 @@ pub(super) fn fungame_web() -> ServiceSpec {
 // ---------------------------------------------------------------- funflix-web
 
 pub(super) fn funflix_web() -> ServiceSpec {
-    let backend_cfg = env_opt("FUNFLIX_WEB_BACKEND_CONFIG");
-    let frontend_cfg = env_opt("FUNFLIX_WEB_FRONTEND_CONFIG");
+    let saved = crate::service::settings::Settings::load("funflix");
+    let backend_cfg = saved.opt("FUNFLIX_WEB_BACKEND_CONFIG");
+    let frontend_cfg = saved.opt("FUNFLIX_WEB_FRONTEND_CONFIG");
 
     let mut backend_start = args!["--host", Arg::Host, "--port", Arg::Port];
     if let Some(c) = &backend_cfg {
@@ -252,8 +258,8 @@ pub(super) fn funflix_web() -> ServiceSpec {
             &env_str("FUNFLIX_WEB_BACKEND_PACKAGE", "funflix-api"),
             "funflix-api",
         ),
-        &env_str("FUNFLIX_WEB_BACKEND_HOST", "127.0.0.1"),
-        env_port("FUNFLIX_WEB_BACKEND_PORT", 18810),
+        &saved.text("FUNFLIX_WEB_BACKEND_HOST", "127.0.0.1"),
+        saved.port("FUNFLIX_WEB_BACKEND_PORT", 18810),
     )
     .version(env_opt("FUNFLIX_WEB_BACKEND_VERSION"))
     .cli_shape(server_shape_with(backend_start, vec![], vec![]));
@@ -265,8 +271,8 @@ pub(super) fn funflix_web() -> ServiceSpec {
             &env_str("FUNFLIX_WEB_FRONTEND_PACKAGE", "@farfarfun/funflix-web"),
             "funflix-web",
         ),
-        &env_str("FUNFLIX_WEB_FRONTEND_HOST", "127.0.0.1"),
-        env_port("FUNFLIX_WEB_FRONTEND_PORT", 8810),
+        &saved.text("FUNFLIX_WEB_FRONTEND_HOST", "127.0.0.1"),
+        saved.port("FUNFLIX_WEB_FRONTEND_PORT", 8810),
     )
     .version(env_opt("FUNFLIX_WEB_FRONTEND_VERSION"))
     .cli_shape(server_shape_with(frontend_start, vec![], vec![]));
