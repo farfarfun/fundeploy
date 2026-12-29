@@ -249,10 +249,14 @@ fn runner_config_keeps_credentials_private_and_bound_to_their_endpoints() {
     let root = fleet.workspace();
     let hub = "https://hub.example.invalid";
     let gateway = "https://gateway.example.invalid";
+    let ca = fleet.home.path().join("private-ca.pem");
+    fs::write(&ca, "test fixture").unwrap();
     fleet.check(
         fleet
             .command(&["config", "runner", "--hub", hub, "--name", "工作站"])
             .args(["--root", &root, "--parallel", "1"])
+            .arg("--ca-cert")
+            .arg(&ca)
             .args(["--gateway", gateway, "--model", "test"])
             .env("FUNFLEET_RUNNER_TOKEN", TEST_RUNNER)
             .env("FUNFLEET_RUNNER_CODEX_KEY", TEST_KEY),
@@ -263,7 +267,7 @@ fn runner_config_keeps_credentials_private_and_bound_to_their_endpoints() {
     assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
     let preview = fleet.run(&["runner", "config", "--show"], true);
     assert!(preview.contains(hub) && preview.contains("******") && preview.contains(gateway));
-    assert!(preview.contains("工作站"));
+    assert!(preview.contains("工作站") && preview.contains("private-ca.pem"));
     let saved = fleet.runner();
     assert_eq!(saved["hub"], hub);
     assert_eq!(saved["name"], "工作站");

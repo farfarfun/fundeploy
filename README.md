@@ -341,6 +341,8 @@ fundeploy service funfleet hub restart
 
 **Runner** 在可信执行机安装 Git 和 Codex CLI，完成本机 Codex 登录，或在向导中设置专用网关。先在 Hub 登记机器，远程 Runner 只接收该机器令牌。同机使用默认 `local` 与匹配的回环地址时可沿用自动生成的机器令牌。仓库须是已存在的 Git 根目录。更换 Hub、机器或网关时需要重新核对相应凭据。
 
+每台 Runner 授权一个仓库，Hub 按机器名派发到 `default` 工作区。更换仓库前先处理排队和运行中的任务并停止 Runner。新项目建议登记新机器名，避免旧任务在新目录执行。
+
 ```bash
 fundeploy service funfleet runner config
 fundeploy service funfleet runner start

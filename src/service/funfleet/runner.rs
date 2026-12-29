@@ -268,6 +268,12 @@ pub(super) fn show(home: &Path) -> Result<()> {
     ui::kv("机器", Some(&profile.name));
     ui::kv("机器令牌", Some("******"));
     ui::kv("授权仓库", profile.root.to_str());
+    if let Some(ca) = &profile.ca_cert {
+        ui::kv(
+            "Hub 私有 CA",
+            Some(&ca.to_string_lossy().escape_debug().to_string()),
+        );
+    }
     ui::kv("并发数", Some(&profile.parallel.to_string()));
     ui::kv(
         "Codex",
@@ -448,6 +454,9 @@ pub(super) fn configure(home: &Path, args: &[String]) -> Result<()> {
         gateway,
     };
     runner.validate(home, local.as_ref())?;
+    if same.is_some_and(|p| p.root != runner.root) {
+        ui::warn("相同机器名会接收原仓库的排队任务。启动前请核对队列，切换项目建议登记新机器名。");
+    }
     config::save_private(home, FILE, &runner)?;
     ui::ok(
         "已保存 Runner 配置。运行 fundeploy service funfleet runner restart 应用，首次可用 start。",
@@ -555,7 +564,10 @@ mod tests {
         assert!(load(&home).is_err());
         std::env::remove_var("FUNFLEET_PORT");
         std::env::set_var(TOKEN, "D".repeat(32));
-        configure(&home, &args(&["--hub", "http://127.0.0.1:8931"]))?;
+        configure(
+            &home,
+            &args(&["--hub", "http://127.0.0.1:8931", "--name", "other"]),
+        )?;
         assert!(load(&home)?.token != hub.runners["local"]);
         let mut bad = runner;
         bad.token = hub.token;
