@@ -9,7 +9,12 @@ use super::{
 use crate::common::{cmd, env, port, proc};
 use crate::ui;
 use anyhow::{bail, ensure, Context, Result};
-use std::{fs, os::unix::fs::symlink, path::Path};
+use std::{
+    fs,
+    os::unix::fs::symlink,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 pub(super) struct Funfleet(DaemonSpec, Option<runner::Runner>);
 
@@ -291,24 +296,62 @@ impl Daemon for Funfleet {
         Ok(())
     }
 
+    fn managed_pid(&self, p: &Proc) -> Option<i32> {
+        // 同一程序也可手动启动，且 Hub 和 Runner 共用它。必须同时匹配启动标记与可执行文件。
+        let file = self.0.pid_file(p);
+        let pid = proc::read_pid_file(&file)?;
+        if proc::protected(pid).is_some() || !proc::is_alive(pid) {
+            return None;
+        }
+        let exe = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        let expected = self.0.app_dir().join(&p.bin).canonicalize().ok()?;
+        let marker = format!("FUNDEPLOY_SERVICE_PID_FILE={}", file.display());
+        (exe == expected
+            && fs::read(format!("/proc/{pid}/environ"))
+                .ok()?
+                .split(|b| *b == 0)
+                .any(|var| var == marker.as_bytes()))
+        .then_some(pid)
+    }
+
     fn kill(&self, p: &Proc) -> Result<()> {
         self.check_paths()?;
         let file = self.0.pid_file(p);
-        if let Some(pid) = proc::read_pid_file(&file).filter(|&pid| proc::is_alive(pid)) {
+        let recorded = proc::read_pid_file(&file);
+        if let Some(pid) = recorded.filter(|&pid| proc::is_alive(pid)) {
             ensure!(
-                pid > 1 && proc::protected(pid).is_none() && self.managed_pid(p) == Some(pid),
-                "无法确认 PID {pid} 属于 FunFleet Hub，已保留该进程"
+                self.managed_pid(p) == Some(pid),
+                "无法确认 PID {pid} 属于 {}，已保留该进程",
+                p.label
             );
             proc::stop_pid(pid, START_TIMEOUT, false)?;
+            ensure!(
+                !proc::is_alive(pid),
+                "{} PID {pid} 未退出，保留进程记录",
+                p.label
+            );
         }
         if file.try_exists()? {
+            ensure!(
+                proc::read_pid_file(&file) == recorded,
+                "{} 进程记录已变更",
+                p.label
+            );
             fs::remove_file(file)?;
         }
-        ensure!(
-            p.port == 0 || !port::is_listening(HOST, p.port),
-            "端口 {} 仍被占用，未终止其他进程",
-            p.port
-        );
+        if p.port != 0 {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while port::is_listening(HOST, p.port) {
+                let listener = port::listener_pid(p.port);
+                if recorded.is_none()
+                    || (listener.is_some() && listener != recorded)
+                    || Instant::now() >= deadline
+                {
+                    bail!("端口 {} 仍被占用，未终止其他进程（原 PID {recorded:?}，监听 PID {listener:?}）",p.port);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
         Ok(())
     }
 

@@ -79,6 +79,7 @@ impl Fleet {
         repo.canonicalize().unwrap().to_str().unwrap().to_owned()
     }
 
+    #[track_caller]
     fn check(&self, cmd: &mut Command, success: bool) -> String {
         let out = cmd.output().unwrap();
         let text = String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap();
@@ -88,10 +89,12 @@ impl Fleet {
         for secret in [TEST_OWNER, TEST_RUNNER, OTHER_RUNNER, TEST_KEY] {
             assert!(!text.contains(secret), "输出包含测试凭据");
         }
-        assert_eq!(out.status.success(), success, "{text}");
+        let operation = cmd.get_args().skip(2).take(2).collect::<Vec<_>>();
+        assert_eq!(out.status.success(), success, "{operation:?} {text}");
         text
     }
 
+    #[track_caller]
     fn run(&self, args: &[&str], success: bool) -> String {
         self.check(&mut self.command(args), success)
     }
