@@ -520,7 +520,7 @@ pub(super) fn pick_and_run(svc: &dyn Service) -> Result<()> {
 
     let mut actions = Action::menu();
     if !service::systemd::supported(svc.name()) {
-        actions.retain(|a| !matches!(a, Action::Enable { .. } | Action::Disable { .. }));
+        actions.retain(|a| !matches!(a, Action::Enable(_) | Action::Disable(_)));
     }
     let extras = svc.extras();
     let labels = action_labels(actions.iter().map(Action::label).collect(), extras);
@@ -532,6 +532,17 @@ pub(super) fn pick_and_run(svc: &dyn Service) -> Result<()> {
             let refreshed = service::registry::find(svc.name());
             let svc = refreshed.as_deref().unwrap_or(svc);
             match actions.get(idx) {
+                Some(Action::Enable(_)) => {
+                    let choices = [
+                        "用户级 systemd（当前账号开启 linger）".to_string(),
+                        "系统级 systemd（用当前账号运行，管理需要 root 或 sudo）".to_string(),
+                    ];
+                    let scope = match choose_index("开机自启方式", &choices)? {
+                        0 => service::AutostartScope::User,
+                        _ => service::AutostartScope::System,
+                    };
+                    svc.autostart_in(true, false, Some(scope))
+                }
                 // 带必填参数的动作，菜单里只占了个位，这会儿才问。
                 Some(a) if a.needs_input() => {
                     let version = ui::input("回退到哪个版本（例如 1.1.109）", "")?;

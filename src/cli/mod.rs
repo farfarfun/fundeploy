@@ -268,6 +268,31 @@ enum SourceAction {
     },
 }
 
+#[derive(clap::Args, Clone, Default)]
+struct AutostartOptions {
+    /// 同时启动或停止服务
+    #[arg(long)]
+    now: bool,
+    /// 用户级 systemd，首次启用时默认使用
+    #[arg(long, conflicts_with = "system")]
+    user: bool,
+    /// 系统级 systemd，使用当前账号运行，管理时需要 root 或 sudo
+    #[arg(long)]
+    system: bool,
+}
+
+impl AutostartOptions {
+    fn scope(&self) -> Option<service::AutostartScope> {
+        if self.system {
+            Some(service::AutostartScope::System)
+        } else if self.user {
+            Some(service::AutostartScope::User)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Subcommand, Clone)]
 enum Action {
     /// 查看和修改服务配置
@@ -299,22 +324,14 @@ enum Action {
     Restart,
     /// 启用开机自启（Linux systemd，支持 new-api、frpc、frps）
     #[command(
-        override_usage = "fundeploy service <new-api|frpc|frps> enable [--now]\n       fundeploy service frp <client|server> enable [--now]"
+        override_usage = "fundeploy service <new-api|frpc|frps> enable [--now] [--user|--system]\n       fundeploy service frp <client|server> enable [--now] [--user|--system]"
     )]
-    Enable {
-        /// 同时启动服务
-        #[arg(long)]
-        now: bool,
-    },
+    Enable(AutostartOptions),
     /// 关闭开机自启（Linux systemd，支持 new-api、frpc、frps）
     #[command(
-        override_usage = "fundeploy service <new-api|frpc|frps> disable [--now]\n       fundeploy service frp <client|server> disable [--now]"
+        override_usage = "fundeploy service <new-api|frpc|frps> disable [--now] [--user|--system]\n       fundeploy service frp <client|server> disable [--now] [--user|--system]"
     )]
-    Disable {
-        /// 同时停止服务
-        #[arg(long)]
-        now: bool,
-    },
+    Disable(AutostartOptions),
     /// 看状态
     Status,
     /// 卸载
@@ -358,8 +375,8 @@ impl Action {
             Action::Run => "run      前台运行".to_string(),
             Action::Stop => "stop     停止".to_string(),
             Action::Restart => "restart  重启".to_string(),
-            Action::Enable { .. } => "enable   开启开机自启".to_string(),
-            Action::Disable { .. } => "disable  关闭开机自启".to_string(),
+            Action::Enable(_) => "enable   开启开机自启".to_string(),
+            Action::Disable(_) => "disable  关闭开机自启".to_string(),
             Action::Status => "status   看状态".to_string(),
             Action::Uninstall => "uninstall 卸载".to_string(),
             Action::Extra(argv) => argv.join(" "),
@@ -387,8 +404,8 @@ impl Action {
             Action::Start,
             Action::Stop,
             Action::Restart,
-            Action::Enable { now: false },
-            Action::Disable { now: false },
+            Action::Enable(AutostartOptions::default()),
+            Action::Disable(AutostartOptions::default()),
             Action::Install { version: None },
             Action::Upgrade,
             Action::Run,
@@ -410,8 +427,8 @@ impl Action {
             Action::Run => svc.run(),
             Action::Stop => svc.stop(),
             Action::Restart => svc.restart(),
-            Action::Enable { now } => svc.autostart(true, *now),
-            Action::Disable { now } => svc.autostart(false, *now),
+            Action::Enable(opts) => svc.autostart_in(true, opts.now, opts.scope()),
+            Action::Disable(opts) => svc.autostart_in(false, opts.now, opts.scope()),
             Action::Status => svc.status(),
             Action::Uninstall => svc.uninstall(),
             Action::Extra(argv) => run_extra(svc, argv),

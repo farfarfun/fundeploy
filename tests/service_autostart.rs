@@ -100,12 +100,13 @@ fn autostart_and_running_state_change_independently() {
     let enabled = || marked(h, "fundeploy-new-api.service.enabled");
     let help = fd(&["new-api", "enable", "--help"]);
     assert!(
-        help.contains("new-api|frpc|frps") && help.contains("frp <client|server> enable [--now]")
+        help.contains("new-api|frpc|frps")
+            && help.contains("frp <client|server> enable [--now] [--user|--system]")
     );
     fd(&["new-api", "enable"]);
     assert!(enabled() && !active() && h.join("linger").exists());
-    assert!(fd(&["new-api", "status"]).contains("已启用"));
-    fd(&["new-api", "enable", "--now"]);
+    assert!(fd(&["new-api", "status"]).contains("已启用（用户级 systemd）"));
+    fd(&["new-api", "enable", "--user", "--now"]);
     assert!(active());
     fd(&["new-api", "stop"]);
     assert!(enabled() && !active());
@@ -128,6 +129,56 @@ fn autostart_and_running_state_change_independently() {
         3
     );
     assert!(!calls.contains("disable-linger"));
+}
+
+#[test]
+fn explicit_scope_never_stops_or_replaces_the_other_manager() {
+    let temp = setup();
+    let h = temp.path();
+    for action in ["enable", "disable"] {
+        check(
+            &mut command(h, &["frp", "server", action, "--system", "--user"]),
+            false,
+        );
+    }
+    assert!(!h.join("calls").exists());
+    check(
+        &mut command(h, &["new-api", "enable", "--user", "--now"]),
+        true,
+    );
+    let before = fs::read(h.join("calls")).unwrap();
+    for action in ["enable", "disable"] {
+        let msg = check(
+            &mut command(h, &["new-api", action, "--system", "--now"]),
+            false,
+        );
+        assert!(msg.contains("disable --user --now"));
+    }
+    assert_eq!(before, fs::read(h.join("calls")).unwrap());
+    assert!(marked(h, "fundeploy-new-api.service.active"));
+    assert!(marked(h, "fundeploy-new-api.service.enabled"));
+}
+
+#[test]
+fn system_registration_checks_manual_units_without_enabling_linger() {
+    let temp = setup();
+    let h = temp.path();
+    for scope in ["--system", "--user"] {
+        let manual = h.join(format!("{scope}-new-api.service"));
+        fs::write(&manual, "manual").unwrap();
+        let err = check(&mut command(h, &["new-api", "enable", "--system"]), false);
+        assert!(err.contains("停用原服务"));
+        fs::remove_file(manual).unwrap();
+    }
+    fs::write(h.join("offline"), "").unwrap();
+    let wants = h.join(".config/systemd/user/default.target.wants");
+    fs::create_dir_all(&wants).unwrap();
+    let link = wants.join("new-api.service");
+    symlink("../new-api.service", &link).unwrap();
+    let err = check(&mut command(h, &["new-api", "enable", "--system"]), false);
+    assert!(err.contains("已有用户级自启项") && link.is_symlink());
+    let calls = fs::read_to_string(h.join("calls")).unwrap();
+    assert!(!calls.contains("linger") && !calls.contains("daemon-reload"));
 }
 
 #[test]

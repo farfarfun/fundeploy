@@ -61,6 +61,7 @@ const START_TIMEOUT: Duration = Duration::from_secs(30);
 const FORCE_GRACE: Duration = Duration::from_secs(5);
 
 pub use crate::Extra;
+pub use systemd::Scope as AutostartScope;
 
 /// 一个服务能做的事。两族各自实现一遍，命令行只认这个。
 pub trait Service {
@@ -84,7 +85,16 @@ pub trait Service {
     fn status(&self) -> anyhow::Result<()>;
     fn uninstall(&self) -> anyhow::Result<()>;
 
-    fn autostart(&self, _enable: bool, _now: bool) -> anyhow::Result<()> {
+    fn autostart(&self, enable: bool, now: bool) -> anyhow::Result<()> {
+        self.autostart_in(enable, now, None)
+    }
+
+    fn autostart_in(
+        &self,
+        _enable: bool,
+        _now: bool,
+        _scope: Option<AutostartScope>,
+    ) -> anyhow::Result<()> {
         anyhow::bail!(
             "{} 不支持此开机自启操作。当前支持 Linux 上的 new-api、frpc、frps",
             self.name()

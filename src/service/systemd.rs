@@ -1,11 +1,13 @@
-//! Linux 用户级 systemd。自启沿用服务自己的配置、启动检查、PID 和日志。
+//! Linux 用户级和系统级 systemd。自启沿用服务自己的配置、启动检查、PID 和日志。
 use super::daemon::{Daemon, DaemonSpec};
 use crate::common::{cmd, env};
 use crate::ui;
 use anyhow::{bail, ensure, Context, Result};
 use std::fs;
-use std::io::Write;
+use std::io::{Seek, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 pub(crate) fn supported(name: &str) -> bool {
@@ -20,7 +22,6 @@ pub(super) fn user_manager() -> Result<Option<Vec<cmd::EnvEdit>>> {
     }
     let mut vars = vec![("LC_ALL".to_owned(), Some("C".to_owned()))];
     if env::opt("XDG_RUNTIME_DIR").is_none() && env::opt("DBUS_SESSION_BUS_ADDRESS").is_none() {
-        use std::os::unix::fs::MetadataExt;
         let dir = format!("/run/user/{}", uid());
         if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && m.uid() == uid()) {
             vars.push(("XDG_RUNTIME_DIR".to_owned(), Some(dir)));
@@ -97,15 +98,69 @@ fn boot_manager(original: &str) -> Result<Vec<cmd::EnvEdit>> {
     bail!("用户级 systemd 不可用，请确认 systemctl --user 可连接后重试")
 }
 
-fn unit_path(name: &str) -> Result<PathBuf> {
-    let root = env::opt("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| env::home().join(".config"));
-    ensure!(root.is_absolute(), "systemd 配置目录必须是绝对路径");
-    Ok(root
-        .join("systemd/user")
-        .join(format!("fundeploy-{name}.service")))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    User,
+    System,
+}
+
+impl Scope {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::User => "--user",
+            Self::System => "--system",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::User => "用户级",
+            Self::System => "系统级",
+        }
+    }
+
+    fn path(self, name: &str) -> Result<PathBuf> {
+        let file = format!("fundeploy-{name}.service");
+        if self == Self::System {
+            return Ok(Path::new("/etc/systemd/system").join(file));
+        }
+        let root = env::opt("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| env::home().join(".config"));
+        ensure!(root.is_absolute(), "systemd 配置目录必须是绝对路径");
+        Ok(root.join("systemd/user").join(file))
+    }
+
+    fn systemctl(self, args: &[&str], vars: &[cmd::EnvEdit]) -> Result<()> {
+        if self == Self::System {
+            let status = admin("systemctl")?.arg(self.flag()).args(args).status()?;
+            ensure!(
+                status.success(),
+                "系统级 systemctl {} 失败，请检查服务状态和管理权限",
+                args.join(" ")
+            );
+            return Ok(());
+        }
+        let mut argv = vec!["systemctl", self.flag()];
+        argv.extend_from_slice(args);
+        cmd::run_with(argv, vars)
+    }
+}
+
+fn registered(name: &str) -> Result<Option<Scope>> {
+    let mut found = None;
+    for scope in [Scope::User, Scope::System] {
+        let path = scope.path(name)?;
+        if path.is_symlink() || path.try_exists()? {
+            ensure!(
+                found.is_none(),
+                "{name} 同时存在用户级和系统级单元，已保留，请先核对这两份配置"
+            );
+            found = Some(scope);
+        }
+    }
+    Ok(found)
 }
 
 fn systemd_path(path: &Path) -> Result<String> {
@@ -117,7 +172,7 @@ fn systemd_path(path: &Path) -> Result<String> {
     Ok(raw.replace('%', "%%"))
 }
 
-fn unit_text(spec: &DaemonSpec, exe: &Path) -> Result<String> {
+fn unit_text(spec: &DaemonSpec, exe: &Path, scope: Scope) -> Result<String> {
     let quote = |s: String| s.replace('\\', "\\\\").replace('"', "\\\"");
     let name = &spec.name;
     let home_var = name.to_ascii_uppercase().replace('-', "_");
@@ -129,14 +184,22 @@ fn unit_text(spec: &DaemonSpec, exe: &Path) -> Result<String> {
     } else {
         ""
     };
+    let (wants, user, target) = match scope {
+        Scope::User => ("", String::new(), "default.target"),
+        Scope::System => (
+            "Wants=network-online.target\n",
+            format!("User={}\n", uid()),
+            "multi-user.target",
+        ),
+    };
     // Type=forking 让现有 start 完成配置检查和就绪检查，再由 systemd 监视实际进程。
     Ok(format!(
         r#"[Unit]
 Description=fundeploy {name}
-After=network-online.target{after}
+{wants}After=network-online.target{after}
 
 [Service]
-Type=forking
+{user}Type=forking
 Environment="{home_var}_SERVICE_HOME={home}"
 Environment=FUNDEPLOY_SYSTEMD_START={name}
 ExecStart="{exe}" service {name} start
@@ -147,22 +210,91 @@ TimeoutStartSec=90
 UMask=0077
 
 [Install]
-WantedBy=default.target
+WantedBy={target}
 "#
     ))
 }
 
-fn check_file(path: &Path, expected: &str) -> Result<bool> {
+fn check_file(path: &Path, expected: &str, scope: Scope) -> Result<bool> {
     ensure!(!path.is_symlink(), "已保留符号链接 {}", path.display());
     if !path.try_exists()? {
         return Ok(false);
     }
+    let meta = fs::symlink_metadata(path)?;
+    if scope == Scope::System {
+        ensure!(
+            meta.uid() == 0 && meta.mode() & 0o022 == 0,
+            "{} 的属主或权限不安全，已保留",
+            path.display()
+        );
+    }
     ensure!(
-        path.is_file() && fs::read_to_string(path)? == expected,
+        meta.is_file() && fs::read_to_string(path)? == expected,
         "{} 与本次配置不符，已保留。请检查自定义服务目录、fundeploy 路径和手工修改",
         path.display()
     );
     Ok(true)
+}
+
+// 只提权写入固定的系统单元。内容经标准输入传递，临时文件归 root 所有，硬链接拒绝覆盖。
+fn write_unit(scope: Scope, path: &Path, text: &str) -> Result<()> {
+    let dir = path.parent().context("无效的 systemd 配置目录")?;
+    if scope == Scope::User {
+        fs::create_dir_all(dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(text.as_bytes())?;
+        file.persist_noclobber(path)?;
+        return Ok(());
+    }
+
+    let mut input = tempfile::tempfile()?;
+    input.write_all(text.as_bytes())?;
+    input.rewind()?;
+    let status = admin("/bin/sh")?
+        .args([
+            "-ec",
+            r#"
+PATH=/usr/bin:/bin
+tmp=$(mktemp "$1.XXXXXXXX")
+trap 'unlink "$tmp"' EXIT
+cat > "$tmp"
+chmod 0644 "$tmp"
+ln -T "$tmp" "$1"
+"#,
+            "fundeploy",
+        ])
+        .arg(path)
+        .stdin(input)
+        .status()?;
+    ensure!(
+        status.success(),
+        "创建系统单元 {} 失败，请检查 sudo 权限或同名文件",
+        path.display()
+    );
+    Ok(())
+}
+
+fn admin(program: &str) -> Result<Command> {
+    if uid() == 0 {
+        return Ok(Command::new(program));
+    }
+    let mut cmd = Command::new(cmd::require("sudo", "管理系统级服务需要 sudo 权限")?);
+    cmd.args(["--", program]);
+    Ok(cmd)
+}
+
+fn remove_unit(scope: Scope, path: &Path) -> Result<()> {
+    if scope == Scope::System {
+        let status = admin("unlink")?.arg(path).status()?;
+        ensure!(
+            status.success(),
+            "移除系统单元 {} 失败，请检查 sudo 权限",
+            path.display()
+        );
+    } else {
+        fs::remove_file(path)?;
+    }
+    Ok(())
 }
 
 fn properties(scope: &str, name: &str, vars: &[cmd::EnvEdit]) -> Result<String> {
@@ -206,46 +338,59 @@ fn check_conflict(scope: &str, name: &str, vars: &[cmd::EnvEdit]) -> Result<()> 
 }
 
 pub(super) struct Unit {
+    scope: Scope,
     path: PathBuf,
     name: String,
+    definition: String,
     vars: Vec<cmd::EnvEdit>,
     pub enabled: bool,
     pub active: bool,
 }
 
 impl Unit {
-    fn load(path: PathBuf, vars: Vec<cmd::EnvEdit>) -> Result<Self> {
-        let name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .context("无效的 systemd 单元名")?;
-        let text = properties("--user", name, &vars)?;
+    fn load(spec: &DaemonSpec, scope: Scope, vars: Vec<cmd::EnvEdit>) -> Result<Self> {
+        let mut unit = Self {
+            scope,
+            path: scope.path(&spec.name)?,
+            name: format!("fundeploy-{}.service", spec.name),
+            definition: unit_text(spec, &std::env::current_exe()?, scope)?,
+            vars,
+            enabled: false,
+            active: false,
+        };
+        unit.refresh()?;
+        Ok(unit)
+    }
+
+    fn refresh(&mut self) -> Result<()> {
         ensure!(
-            Path::new(property(&text, "FragmentPath=")) == path
+            check_file(&self.path, &self.definition, self.scope)?,
+            "单元文件已变动，请重试"
+        );
+        let text = properties(self.scope.flag(), &self.name, &self.vars)?;
+        ensure!(
+            Path::new(property(&text, "FragmentPath=")) == self.path
                 && matches!(property(&text, "UnitFileState="), "enabled" | "disabled")
                 && property(&text, "DropInPaths=").is_empty(),
             "systemd 实际加载的单元与 {} 不符，已中止",
-            path.display()
+            self.path.display()
         );
-        Ok(Self {
-            name: name.to_owned(),
-            path,
-            vars,
-            enabled: property(&text, "UnitFileState=") == "enabled",
-            active: active(&text),
-        })
+        self.enabled = property(&text, "UnitFileState=") == "enabled";
+        self.active = active(&text);
+        Ok(())
     }
 
     pub fn control(&self, action: &str) -> Result<()> {
-        cmd::run_with(["systemctl", "--user", action, &self.name], &self.vars)
+        self.scope.systemctl(&[action, &self.name], &self.vars)
     }
 
-    fn set_enabled(&self, enabled: bool) -> Result<()> {
+    fn set_enabled(&mut self, enabled: bool) -> Result<()> {
         if self.enabled != enabled {
             let action = if enabled { "enable" } else { "disable" };
             self.control(action)?;
+            self.refresh()?;
             ensure!(
-                Self::load(self.path.clone(), self.vars.clone())?.enabled == enabled,
+                self.enabled == enabled,
                 "未能确认 {} 的 {action} 操作生效",
                 self.name
             );
@@ -253,16 +398,22 @@ impl Unit {
         Ok(())
     }
 
-    pub fn disable(self, now: bool) -> Result<()> {
+    pub fn disable(mut self, now: bool) -> Result<()> {
         self.set_enabled(false)?;
         if self.active {
             if !now {
                 return Ok(());
             }
             self.control("stop")?;
+            self.refresh()?;
         }
-        fs::remove_file(self.path)?;
-        cmd::run_with(["systemctl", "--user", "daemon-reload"], &self.vars)
+        ensure!(
+            !self.active && !self.enabled,
+            "{} 仍在运行或已启用，已保留单元",
+            self.name
+        );
+        remove_unit(self.scope, &self.path)?;
+        self.scope.systemctl(&["daemon-reload"], &self.vars)
     }
 }
 
@@ -270,24 +421,33 @@ pub(super) fn current(spec: &DaemonSpec) -> Result<Option<Unit>> {
     if !supported(&spec.name) {
         return Ok(None);
     }
-    let path = unit_path(&spec.name)?;
-    if !path.is_symlink() && !path.try_exists()? {
+    let Some(scope) = registered(&spec.name)? else {
         return Ok(None);
-    }
-    check_file(&path, &unit_text(spec, &std::env::current_exe()?)?)?;
-    let vars = user_manager()?.context("用户级 systemd 不可用，无法安全管理原服务")?;
-    Unit::load(path, vars).map(Some)
+    };
+    let vars = match scope {
+        Scope::User => user_manager()?.context("用户级 systemd 不可用，无法安全管理原服务")?,
+        Scope::System => vec![],
+    };
+    Unit::load(spec, scope, vars).map(Some)
 }
 
 pub(super) fn status(spec: &DaemonSpec) -> Result<&'static str> {
     match current(spec)? {
-        Some(unit) if unit.enabled && lingering()? => Ok("已启用（systemd）"),
+        Some(unit) if unit.enabled && unit.scope == Scope::System => Ok("已启用（系统级 systemd）"),
+        Some(unit) if unit.enabled && lingering()? => Ok("已启用（用户级 systemd）"),
         Some(unit) if unit.enabled => Ok("仅登录时启动，需开启 linger"),
+        Some(unit) if unit.active && unit.scope == Scope::System => Ok("未启用（系统级仍在运行）"),
+        Some(unit) if unit.active => Ok("未启用（用户级仍在运行）"),
         _ => Ok("未启用"),
     }
 }
 
-pub(super) fn set(service: &impl Daemon, enable: bool, now: bool) -> Result<()> {
+pub(super) fn set(
+    service: &impl Daemon,
+    enable: bool,
+    now: bool,
+    requested: Option<Scope>,
+) -> Result<()> {
     let spec = service.spec();
     let name = &spec.name;
     ensure!(
@@ -295,6 +455,16 @@ pub(super) fn set(service: &impl Daemon, enable: bool, now: bool) -> Result<()> 
         "当前仅支持 Linux 上的 new-api、frpc、frps 开机自启"
     );
     spec.validate()?;
+    let existing = registered(name)?;
+    if let (Some(old), Some(new)) = (existing, requested) {
+        ensure!(
+            old == new,
+            "{name} 已注册{}自启。切换前请先执行 fundeploy service {name} disable {} --now",
+            old.label(),
+            old.flag()
+        );
+    }
+    let scope = requested.or(existing).unwrap_or(Scope::User);
     if !enable {
         if let Some(unit) = current(spec)? {
             unit.disable(now)?;
@@ -318,16 +488,45 @@ pub(super) fn set(service: &impl Daemon, enable: bool, now: bool) -> Result<()> 
             "当前端口 {port} 仅在此会话生效，开机时会使用 {saved}。请先执行 fundeploy service new-api config --set PORT={port}");
     }
     cmd::require("systemctl", "开机自启需要 Linux systemd")?;
-    let path = unit_path(name)?;
-    let text = unit_text(spec, &std::env::current_exe()?)?;
-    let exists = check_file(&path, &text)?;
+    let path = scope.path(name)?;
+    let text = unit_text(spec, &std::env::current_exe()?, scope)?;
+    let exists = check_file(&path, &text, scope)?;
     let original = format!("{name}.service");
     let unit_name = format!("fundeploy-{name}.service");
     check_conflict("--system", &original, &[])?;
-    check_conflict("--system", &unit_name, &[])?;
-    let vars = boot_manager(&original)?;
+    let vars = match scope {
+        Scope::User => {
+            check_conflict("--system", &unit_name, &[])?;
+            boot_manager(&original)?
+        }
+        Scope::System => {
+            if let Some(user_vars) = user_manager()? {
+                check_conflict("--user", &original, &user_vars)?;
+                check_conflict("--user", &unit_name, &user_vars)?;
+            } else {
+                // 无登录会话时也要保留手工注册的登录自启项。
+                let wants = Scope::User
+                    .path(name)?
+                    .with_file_name("default.target.wants");
+                for dir in [
+                    wants,
+                    PathBuf::from("/etc/systemd/user/default.target.wants"),
+                ] {
+                    for file in [&original, &unit_name] {
+                        let link = dir.join(file);
+                        ensure!(
+                            !link.is_symlink() && !link.try_exists()?,
+                            "已有用户级自启项 {}，请先核对并停用原服务",
+                            link.display()
+                        );
+                    }
+                }
+            }
+            vec![]
+        }
+    };
     if !exists {
-        let info = properties("--user", &unit_name, &vars)?;
+        let info = properties(scope.flag(), &unit_name, &vars)?;
         ensure!(
             !active(&info)
                 && property(&info, "FragmentPath=").is_empty()
@@ -335,37 +534,91 @@ pub(super) fn set(service: &impl Daemon, enable: bool, now: bool) -> Result<()> 
                 && property(&info, "UnitFileState=").is_empty(),
             "已有同名单元 {unit_name}，已保留"
         );
-        let dir = path.parent().context("无效的 systemd 配置目录")?;
-        fs::create_dir_all(dir)?;
-        let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        file.write_all(text.as_bytes())?;
-        file.persist_noclobber(&path)?;
+        write_unit(scope, &path, &text)?;
     }
     let mut attempted = false;
     let result = (|| -> Result<()> {
-        cmd::run_with(["systemctl", "--user", "daemon-reload"], &vars)?;
-        let unit = Unit::load(path.clone(), vars.clone())?;
+        scope.systemctl(&["daemon-reload"], &vars)?;
+        let mut unit = Unit::load(spec, scope, vars.clone())?;
         attempted = !unit.enabled;
         unit.set_enabled(true)
     })();
-    if result.is_err() && !exists && check_file(&path, &text)? {
+    if result.is_err() && !exists && check_file(&path, &text, scope)? {
         if attempted {
-            Unit::load(path.clone(), vars.clone())?.set_enabled(false)?;
+            Unit::load(spec, scope, vars.clone())?.set_enabled(false)?;
         }
-        fs::remove_file(&path)?;
-        let _ = cmd::try_run_with(["systemctl", "--user", "daemon-reload"], &vars);
+        remove_unit(scope, &path)?;
+        let _ = scope.systemctl(&["daemon-reload"], &vars);
     }
     result?;
     ui::ok(format!(
-        "{name} 已启用开机自启，单元文件 {}",
+        "{name} 已启用开机自启（{}），单元文件 {}",
+        scope.label(),
         path.display()
     ));
     if now {
         service.start().with_context(|| {
             format!(
-                "已启用开机自启，但 {name} 本次启动失败。请检查 journalctl --user -u {unit_name}"
+                "已启用开机自启，但 {name} 本次启动失败。请检查 journalctl {} -u {unit_name}",
+                scope.flag()
             )
         })?;
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::common::env::test_env::EnvGuard;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn 自启沿用原用户单元格式且系统级使用安装账号() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = EnvGuard::set(&[("FRPC_SERVICE_HOME", dir.path().to_str())]);
+        let service = crate::service::frp::client();
+        let exe = Path::new("/opt/test 100%/fundeploy");
+        let user = unit_text(service.spec(), exe, Scope::User).unwrap();
+        let system = unit_text(service.spec(), exe, Scope::System).unwrap();
+        assert_eq!(
+            Scope::System.path("frpc").unwrap(),
+            Path::new("/etc/systemd/system/fundeploy-frpc.service")
+        );
+        assert!(!user.contains("User="));
+        assert!(user.ends_with("WantedBy=default.target\n"));
+        assert!(system.contains(&format!("\nUser={}\n", uid())));
+        assert!(system.contains(
+            "Wants=network-online.target\nAfter=network-online.target fundeploy-frps.service"
+        ));
+        assert!(system.ends_with("WantedBy=multi-user.target\n"));
+        for text in [user, system] {
+            assert!(text.contains(r#"ExecStart="/opt/test 100%%/fundeploy" service frpc start"#));
+            assert!(text.contains(&format!("FRPC_SERVICE_HOME={}", dir.path().display())));
+            assert!(text.contains("PIDFile=") && !text.contains("FRP_TOKEN"));
+        }
+    }
+
+    #[test]
+    fn 系统单元原子写入并保留同名文件() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sudo = root.join("sudo");
+        fs::write(
+            &sudo,
+            "#!/bin/sh\n[ \"$1\" = -- ] || exit 1\nshift\nexec \"$@\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&sudo, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = root.join("fundeploy-new-api.service");
+        let search = format!("{}:/usr/bin:/bin", root.display());
+        let _guard = EnvGuard::set(&[("PATH", Some(&search))]);
+        let text = "[Service]\nUser=1000\nEnvironment=\"NAME=$HOME 100%%\"\n";
+        write_unit(Scope::System, &path, text).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o644);
+        assert!(write_unit(Scope::System, &path, "replacement").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(check_file(&path, text, Scope::System).is_err());
+    }
 }

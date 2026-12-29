@@ -958,8 +958,8 @@ impl<T: Daemon> Service for Adapter<T> {
     fn restart(&self) -> Result<()> {
         self.0.restart()
     }
-    fn autostart(&self, enable: bool, now: bool) -> Result<()> {
-        systemd::set(&self.0, enable, now)
+    fn autostart_in(&self, enable: bool, now: bool, scope: Option<systemd::Scope>) -> Result<()> {
+        systemd::set(&self.0, enable, now, scope)
     }
     fn status(&self) -> Result<()> {
         self.0.status()

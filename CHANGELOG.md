@@ -6,7 +6,7 @@
 ## [0.3.46] - 未发布
 
 - 所有服务新增统一的 `config` 入口。向导先列出配置文件完整路径、当前值、默认值和未设置项，对口令、令牌和连接串打码。用 `config --show` 只查看配置。
-- Linux 上的 New API、FRP 客户端和服务端支持 `enable`、`disable` 管理开机自启，`--now` 可同步启停。`status` 显示自启状态，启用前检查已有 systemd 服务，卸载时清理受管单元。
+- Linux 上的 New API、FRP 客户端和服务端新增 `enable`、`disable` 管理开机自启。可选用户级 `--user` 或系统级 `--system`，加 `--now` 同步启停。`status` 显示自启方式，启用前检查已有单元，升级保留自启设置，卸载清理对应单元。
 - 合并 FRP 入口，先选客户端或服务端，再配置和管理进程。保留 `frpc`、`frps` 旧命令和已有配置，新配置的默认端口改为 `8700`。客户端支持交互增删改 TCP 映射和设置首次连接失败后的重试行为。
 - 修复 code-server 的 IPv6 监听地址格式，保留 FunClash 的端口环境变量优先级，并在命令执行失败时隐藏密码参数。
 - Paperclip 的安装、检查、预下载和升级统一使用最新正式版。移除 `install-canary`、`channels` 和 `PAPERCLIP_CHANNEL`，原来选择开发版的脚本需去掉通道参数。

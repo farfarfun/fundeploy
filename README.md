@@ -242,26 +242,41 @@ fundeploy service farfarfun-web status
 
 #### Linux 开机自启
 
-用安装服务的账号运行命令。先用 `config` 保存配置，再按需启用各个服务。FRP 两端可以分别在不同机器上启用。
+New API、FRP 服务端和客户端可以分别选择用户级或系统级 systemd。用安装服务的账号运行 fundeploy，先用 `config` 保存配置。交互菜单选 `enable` 后也能选择自启方式。
+
+| 方式 | 适用条件 | 单元文件 |
+| --- | --- | --- |
+| `--user`，首次启用时默认 | 有 systemd 用户服务和 systemd-logind，允许为当前账号开启 linger | `~/.config/systemd/user/fundeploy-<服务>.service`，遵循 `XDG_CONFIG_HOME` |
+| `--system` | 可用 root 或 sudo 管理系统服务，无需用户会话和 linger | `/etc/systemd/system/fundeploy-<服务>.service` |
 
 ```bash
-fundeploy service new-api enable --now       # 开机自启并立即启动
-fundeploy service frp server enable --now    # 等同于 service frps enable --now
-fundeploy service frp client enable          # 只设自启，当前运行状态不变
+fundeploy service new-api enable --system --now    # 系统级自启并立即启动
+fundeploy service frp server enable --system --now # 也可用 service frps
+fundeploy service frp client enable --user         # 用户级自启，保留当前运行状态
 
-fundeploy service new-api status             # 查看运行状态、自启状态和日志路径
-fundeploy service frp status                 # 同时查看两端
-fundeploy service frpc disable               # 取消自启，保留正在运行的进程
-fundeploy service frps disable --now         # 取消自启并立即停止
+fundeploy service new-api status                   # 查看自启方式、运行状态和日志路径
+fundeploy service frp status                       # 同时查看两端
+fundeploy service frps restart                     # 自动识别已注册的方式
+fundeploy service frpc disable                     # 取消自启，保留正在运行的进程
+fundeploy service frps disable --system --now      # 取消自启并立即停止
 ```
 
-启用后继续用 `fundeploy service <服务> start|stop|restart|upgrade` 管理。`stop` 只停本次运行，重启机器后仍会启动。已由 fundeploy 在后台启动的进程会保留，下一次 `restart` 或开机时由 systemd 启动。升级和回退沿用自启设置，卸载时清理对应的用户单元。
+**系统级**会以运行 fundeploy 的账号启动服务。普通账号直接执行上面的命令，fundeploy 在写入、移除系统单元和管理系统服务时调用 `sudo`。请勿在整条命令前加 `sudo`，以免切换到 root 的服务目录。查看状态无需提权。
 
-需要 Linux 的 systemd 用户服务和 systemd-logind。首次启用会尝试为当前账号开启 linger，让用户服务在无人登录时也随系统启动。如果权限不足，请在原账号下执行 `sudo loginctl enable-linger "$(id -u)"` 后重试。linger 对整个账号生效，关闭某个服务的自启或卸载时会保留它。
+**用户级**首次启用会尝试为当前账号开启 linger，让用户服务在无人登录时也随系统启动。如果权限不足，请在原账号下执行 `sudo loginctl enable-linger "$(id -u)"` 后重试。linger 对整个账号生效，关闭某个服务的自启或卸载时会保留它。
+
+同一个服务只注册一种方式。已有注册时，省略方式会沿用原设置。`enable` 和 `disable` 默认只改变自启状态，加 `--now` 才同步启停。下面两条命令把 FRP 服务端从用户级切到系统级，切换时会短暂停服。
+
+```bash
+fundeploy service frps disable --user --now
+fundeploy service frps enable --system --now
+```
+
+日常继续使用 `start`、`stop`、`restart`、`upgrade` 和 `rollback`。`stop` 保留自启设置。已由 fundeploy 在后台启动的进程会保留，下一次重启服务或开机时由 systemd 启动。卸载时清理对应单元。
 
 **已有手工部署的 frps** 可先用 `systemctl cat frps.service` 查看原配置，再用 `fundeploy service frp server config --show` 核对地址、端口和令牌设置。确认可以切换并安排好停机时间后，执行 `sudo systemctl disable --now frps.service`，再运行上面的服务端启用命令。如果原来使用用户单元，改用 `systemctl --user` 操作原单元。fundeploy 遇到同名服务正在运行或已设自启时会提示冲突，保留原服务和文件。
 
-用户单元默认为 `~/.config/systemd/user/fundeploy-<服务>.service`，服务名为 `new-api`、`frps` 或 `frpc`。启动时使用注册时的 fundeploy 绝对路径和服务目录，重新读取保存的配置。单元文件不写入口令、令牌或数据库连接串。临时 shell 环境变量不会自动保存，修改 New API 端口可用 `fundeploy service new-api config --set PORT=8801`。启动失败时用 `journalctl --user -u fundeploy-frps.service -n 50` 等命令查看原因。
+单元名中的服务名为 `new-api`、`frps` 或 `frpc`。启动时使用注册时的 fundeploy 绝对路径和服务目录，重新读取保存的配置。单元文件不写入口令、令牌或数据库连接串。临时 shell 环境变量不会自动保存，修改 New API 端口可用 `fundeploy service new-api config --set PORT=8801`。排查 FRP 服务端的启动日志时，用户级用 `journalctl --user -u fundeploy-frps.service -n 50`，系统级用 `sudo journalctl --system -u fundeploy-frps.service -n 50`。
 
 #### 其他服务的管理
 
