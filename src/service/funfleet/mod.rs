@@ -31,7 +31,7 @@ impl Funfleet {
     pub(super) fn new() -> Self {
         let home = env::home().join(".farfarfun/funfleet");
         let saved = config::read_optional(&home).ok().flatten();
-        let port = env::port("FUNFLEET_PORT", saved.as_ref().map_or(8820, |h| h.port));
+        let port = config::effective_port(saved.as_ref());
         let hub = Proc::new(
             "hub",
             "FunFleet Hub",
@@ -99,9 +99,9 @@ impl Funfleet {
         let (action, rest) = match args.split_first() {
             Some((name, rest)) => (name.as_str(), rest),
             None if ui::interactive() => {
-                let mut choices = vec!["config", "start", "status", "restart", "stop", "run"];
+                let mut choices = vec!["config", "start", "status", "restart", "stop"];
                 if !runner {
-                    choices.push("token");
+                    choices.extend(["run", "token"]);
                 }
                 (
                     inquire::Select::new("FunFleet 操作", choices).prompt()?,
@@ -120,10 +120,15 @@ impl Funfleet {
         if action == "token" && !runner {
             return config::token(&self.0.home, rest);
         }
+        // Runner 没有监听端口，前台 run 不记录 PID，无法防止重复接单。
+        ensure!(
+            !runner || action != "run",
+            "请用 runner start 启动托管 Runner"
+        );
         ensure!(rest.is_empty(), "仅 config 和 token 接受额外参数");
         let worker;
         let service = if runner {
-            worker = self.runner(matches!(action, "start" | "restart" | "run"))?;
+            worker = self.runner(matches!(action, "start" | "restart"))?;
             &worker
         } else {
             self
@@ -136,11 +141,12 @@ impl Funfleet {
             "status" => service.status(),
             "--help" | "-h" => {
                 ui::info(
-                    "fundeploy service funfleet [hub|runner] config|start|run|status|restart|stop",
+                    "fundeploy service funfleet hub config|start|run|status|restart|stop|token",
                 );
+                ui::info("fundeploy service funfleet runner config|start|status|restart|stop");
                 Ok(())
             }
-            _ => bail!("未知角色操作，请使用 config、start、run、status、restart 或 stop"),
+            _ => bail!("未知角色操作，请使用 --help 查看可用操作"),
         }
     }
 
@@ -324,7 +330,8 @@ impl Daemon for Funfleet {
                 "无法确认 PID {pid} 属于 {}，已保留该进程",
                 p.label
             );
-            proc::stop_pid(pid, START_TIMEOUT, false)?;
+            // Runner 可派生 Codex，向已确认归属的独立进程组发送停止信号。
+            proc::stop_pid(pid, START_TIMEOUT, p.key == "runner")?;
             ensure!(
                 !proc::is_alive(pid),
                 "{} PID {pid} 未退出，保留进程记录",
@@ -404,6 +411,10 @@ impl Daemon for Funfleet {
         match name {
             "hub" | "master" => self.dispatch(false, args),
             "runner" => self.dispatch(true, args),
+            "config" if matches!(args, [flag] if flag=="--show") => {
+                config::show(&self.0.home)?;
+                runner::show(&self.0.home)
+            }
             "config" => match args.split_first() {
                 Some((s, rest)) if s == "runner" => runner::configure(&self.0.home, rest),
                 Some((s, rest)) if s == "hub" || s == "master" => {

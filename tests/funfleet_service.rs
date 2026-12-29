@@ -138,11 +138,21 @@ fn no_secrets(config: &Value, text: &str) {
 #[test]
 fn defaults_and_private_configuration_survive_uninstall() {
     let mut fleet = Fleet::new();
+    let preview = fleet.run(&["config", "--show"], true);
+    assert!(
+        preview.starts_with("配置文件 /")
+            && preview.contains("当前配置")
+            && preview.contains("8820")
+    );
+    assert!(!fleet.root.exists());
     let list = fleet.run(&[], true);
     assert!(list
         .lines()
         .any(|line| line.trim_start().starts_with("funfleet ") && line.contains("8820")));
     assert!(fleet.run(&["status"], true).contains("127.0.0.1:8820"));
+    assert!(fleet
+        .run(&["runner", "run"], false)
+        .contains("runner start"));
     let socket = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = socket.local_addr().unwrap();
     fleet.port = Some(addr.port());
@@ -157,6 +167,8 @@ fn defaults_and_private_configuration_survive_uninstall() {
             mode
         );
     }
+    let preview = fleet.run(&["hub", "config", "--show"], true);
+    assert!(preview.contains("******") && preview.contains("local"));
     let auth = fleet.config();
     let owner = auth["token"].as_str().unwrap();
     let runner = auth["runners"]["local"].as_str().unwrap();
@@ -239,7 +251,7 @@ fn runner_config_keeps_credentials_private_and_bound_to_their_endpoints() {
     let gateway = "https://gateway.example.invalid";
     fleet.check(
         fleet
-            .command(&["config", "runner", "--hub", hub, "--name", "build"])
+            .command(&["config", "runner", "--hub", hub, "--name", "工作站"])
             .args(["--root", &root, "--parallel", "1"])
             .args(["--gateway", gateway, "--model", "test"])
             .env("FUNFLEET_RUNNER_TOKEN", TEST_RUNNER)
@@ -249,14 +261,17 @@ fn runner_config_keeps_credentials_private_and_bound_to_their_endpoints() {
     assert!(!fleet.root.join("hub.json").exists());
     let path = fleet.root.join("runner.json");
     assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    let preview = fleet.run(&["runner", "config", "--show"], true);
+    assert!(preview.contains(hub) && preview.contains("******") && preview.contains(gateway));
+    assert!(preview.contains("工作站"));
     let saved = fleet.runner();
     assert_eq!(saved["hub"], hub);
-    assert_eq!(saved["name"], "build");
+    assert_eq!(saved["name"], "工作站");
     assert_eq!(saved["root"], root);
     assert_eq!(saved["parallel"], 1);
     assert!(saved["token"] == TEST_RUNNER && saved["gateway"]["key"] == TEST_KEY);
     assert_eq!(saved["gateway"]["url"], format!("{gateway}/v1"));
-    let change = |url: &str| fleet.command(&["runner", "config", "--hub", url, "--name", "build"]);
+    let change = |url: &str| fleet.command(&["runner", "config", "--hub", url, "--name", "工作站"]);
     let other = "https://other.example.invalid";
     fleet.check(
         change("http://remote.example.invalid").env("FUNFLEET_RUNNER_TOKEN", OTHER_RUNNER),
@@ -348,7 +363,10 @@ fn check_runner_registration(fleet: &Fleet, http: &ureq::Agent, auth: &Value) {
         r#"#!/bin/sh
 [ "$#" = 1 ] && [ "$1" = --version ] || exit 2
 [ -z "$FUNFLEET_TOKEN$FUNFLEET_RUNNERS$FUNFLEET_RUNNER_TOKEN" ] || exit 3
-: > "$HOME/codex-probed"
+if [ ! -f "$HOME/codex-probed" ]; then
+    /bin/sleep 60 </dev/null >/dev/null 2>&1 &
+    echo "$!" > "$HOME/codex-probed"
+fi
 echo 'codex-cli 0.154.0'
 "#,
     )
@@ -393,7 +411,14 @@ echo 'codex-cli 0.154.0'
         assert!(Instant::now() < deadline, "未等到唯一的 Runner 注册");
         std::thread::sleep(Duration::from_millis(100));
     }
+    let child = fs::read_to_string(fleet.home.path().join("codex-probed"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(fundeploy::common::proc::is_alive(child));
     fleet.run(&["runner", "stop"], true);
+    assert!(!fundeploy::common::proc::is_alive(child));
     let pid_file = fleet.root.join("run/runner.pid");
     assert!(!pid_file.exists());
     // 两个角色来自同一可执行文件，陈旧的 Runner 记录不能导致 Hub 被停掉。

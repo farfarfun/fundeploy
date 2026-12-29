@@ -16,7 +16,7 @@ const KEY: &str = "FUNFLEET_RUNNER_CODEX_KEY";
 #[derive(Parser)]
 #[command(
     name = "fundeploy service funfleet runner config",
-    about = "无参数进入向导。自动化用 FUNFLEET_RUNNER_TOKEN 和 FUNFLEET_RUNNER_CODEX_KEY 提供密钥。"
+    about = "无参数进入向导。用 config --show 只读预览。自动化用 FUNFLEET_RUNNER_TOKEN 和 FUNFLEET_RUNNER_CODEX_KEY 提供密钥。"
 )]
 struct Options {
     /// Hub 根地址，远端必须用 HTTPS
@@ -70,7 +70,8 @@ pub(super) struct Runner {
 }
 
 fn local_url(hub: &HubConfig) -> Result<String> {
-    endpoint(&format!("http://127.0.0.1:{}", hub.port), true)
+    let port = config::effective_port(Some(hub));
+    endpoint(&format!("http://127.0.0.1:{port}"), true)
 }
 
 fn check_repository(root: &Path, home: &Path) -> Result<()> {
@@ -118,6 +119,15 @@ fn secret(label: &str, var: &str, saved: Option<&str>, interactive: bool) -> Res
 
 impl Runner {
     fn validate(&self, home: &Path, local: Option<&HubConfig>) -> Result<()> {
+        self.validate_fields(local)?;
+        check_repository(&self.root, home)?;
+        if let Some(path) = &self.ca_cert {
+            ensure!(path.is_absolute() && path.is_file(), "Hub CA 文件不可用");
+        }
+        Ok(())
+    }
+
+    fn validate_fields(&self, local: Option<&HubConfig>) -> Result<()> {
         ensure!(
             endpoint(&self.hub, true)? == self.hub,
             "请重新配置 Hub 地址"
@@ -127,10 +137,15 @@ impl Runner {
             "请填写 Hub 登记的机器名"
         );
         ensure!((1..=4).contains(&self.parallel), "并发数须在 1 到 4 之间");
-        check_repository(&self.root, home)?;
-        if let Some(path) = &self.ca_cert {
-            ensure!(path.is_absolute() && path.is_file(), "Hub CA 文件不可用");
-        }
+        // v0.1.0 的 --workspace-root 会去掉末尾空白，不能让它选到相邻仓库。
+        ensure!(
+            self.root.is_absolute()
+                && self
+                    .root
+                    .to_str()
+                    .is_some_and(|p| p.trim_end() == p && !p.chars().any(char::is_control)),
+            "仓库须为 UTF-8 绝对路径，不能含控制字符或以空白结尾"
+        );
         ensure!(
             self.token.len() >= 32 && self.token.bytes().all(|b| b.is_ascii_graphic()),
             "机器令牌须为至少 32 位可见 ASCII 字符"
@@ -141,6 +156,11 @@ impl Runner {
                 ensure!(
                     hub.runners.get(&self.name) == Some(&self.token),
                     "机器名或令牌与本机 Hub 不符，请重新配置 Runner"
+                );
+            } else if self.hub.starts_with("http://") {
+                ensure!(
+                    !hub.runners.values().any(|v| v == &self.token),
+                    "Hub 端口已变化，请重新配置 Runner 地址"
                 );
             }
         }
@@ -235,7 +255,47 @@ pub(super) fn load(home: &Path) -> Result<Runner> {
     Ok(runner)
 }
 
+pub(super) fn show(home: &Path) -> Result<()> {
+    ui::info(format!("配置文件 {}", home.join(FILE).display()));
+    ui::heading("当前配置 · Runner");
+    let Some(profile): Option<Runner> = config::read_private(home, FILE)? else {
+        ui::hint("尚未创建 Runner 配置");
+        return Ok(());
+    };
+    // 预览无需运行 Git、连接 Hub 或创建 CODEX_HOME。只展示通过校验的地址。
+    profile.validate_fields(None)?;
+    ui::kv("Hub", Some(&profile.hub));
+    ui::kv("机器", Some(&profile.name));
+    ui::kv("机器令牌", Some("******"));
+    ui::kv("授权仓库", profile.root.to_str());
+    ui::kv("并发数", Some(&profile.parallel.to_string()));
+    ui::kv(
+        "Codex",
+        Some(if profile.app_server {
+            "app-server"
+        } else {
+            "exec"
+        }),
+    );
+    if let Some(gateway) = profile.gateway {
+        let origin = url::Url::parse(&gateway.url)?
+            .origin()
+            .ascii_serialization();
+        ui::kv("网关", Some(&origin));
+        ui::kv("网关密钥", Some("******"));
+        if !gateway.model.is_empty() {
+            ui::kv("默认模型", Some(&gateway.model));
+        }
+    } else {
+        ui::hint("使用本机 Codex 登录");
+    }
+    Ok(())
+}
+
 pub(super) fn configure(home: &Path, args: &[String]) -> Result<()> {
+    if matches!(args, [arg] if arg == "--show") {
+        return show(home);
+    }
     if matches!(args, [arg] if arg == "--help" || arg == "-h") {
         Options::command().print_help()?;
         return Ok(());
@@ -251,6 +311,9 @@ pub(super) fn configure(home: &Path, args: &[String]) -> Result<()> {
     );
     let old: Option<Runner> = config::read_private(home, FILE)?;
     let old = old.as_ref();
+    if let Some(profile) = old {
+        profile.validate_fields(None)?;
+    }
     let local = config::read_optional(home)?;
     let address = local.as_ref().map(local_url).transpose()?;
     let default = old
@@ -259,7 +322,7 @@ pub(super) fn configure(home: &Path, args: &[String]) -> Result<()> {
             local
                 .as_ref()
                 .and_then(|h| h.url.as_deref())
-                .filter(|_| interactive)
+                .filter(|url| interactive && url.starts_with("https://"))
         })
         .or(address.as_deref())
         .unwrap_or_default();
@@ -325,12 +388,11 @@ pub(super) fn configure(home: &Path, args: &[String]) -> Result<()> {
         };
     }
     let same = same_hub.filter(|p| p.name == name);
-    let saved = matched
-        .and_then(|h| h.runners.get(&name))
-        .or_else(|| same.map(|p| &p.token));
+    let registered = matched.and_then(|h| h.runners.get(&name));
+    let saved = registered.or_else(|| same.map(|p| &p.token));
     let token = secret("机器令牌", TOKEN, saved.map(String::as_str), interactive)?;
     ensure!(
-        same.is_some() || old.is_none_or(|p| p.token != token),
+        same.is_some() || registered == Some(&token) || old.is_none_or(|p| p.token != token),
         "切换 Hub 或机器须提供新的机器令牌"
     );
     let previous = old.and_then(|p| p.gateway.as_ref());
@@ -423,7 +485,7 @@ mod tests {
 
     #[test]
     fn only_exact_loopback_and_name_use_local_machine_token() -> Result<()> {
-        let _guard = EnvGuard::set(&[(TOKEN, None), (KEY, None)]);
+        let _guard = EnvGuard::set(&[(TOKEN, None), (KEY, None), ("FUNFLEET_PORT", None)]);
         let temp = tempfile::tempdir()?;
         let home = temp.path().join("service");
         let root = repository(temp.path())?;
@@ -458,6 +520,9 @@ mod tests {
         let file = home.join(FILE);
         assert_eq!(file.metadata()?.permissions().mode() & 0o777, 0o600);
         let saved = std::fs::read(&file)?;
+        let mut ambiguous = load(&home)?;
+        ambiguous.root.as_mut_os_string().push(" ");
+        assert!(ambiguous.validate_fields(None).is_err());
         let subdir = root.join("src");
         std::fs::create_dir(&subdir)?;
         for values in [
@@ -476,6 +541,22 @@ mod tests {
         }
         let error = configure(&home, &[format!("--token={}", hub.token)]).unwrap_err();
         assert!(!error.to_string().contains(&hub.token));
+        hub.port = 8932;
+        config::save_private(&home, "hub.json", &hub)?;
+        assert!(load(&home).is_err());
+        configure(
+            &home,
+            &args(&["--hub", "http://127.0.0.1:8932", "--name", "local"]),
+        )?;
+        let moved = load(&home)?;
+        assert_eq!(moved.hub, "http://127.0.0.1:8932");
+        assert!(moved.token == hub.runners["local"]);
+        std::env::set_var("FUNFLEET_PORT", "8933");
+        assert!(load(&home).is_err());
+        std::env::remove_var("FUNFLEET_PORT");
+        std::env::set_var(TOKEN, "D".repeat(32));
+        configure(&home, &args(&["--hub", "http://127.0.0.1:8931"]))?;
+        assert!(load(&home)?.token != hub.runners["local"]);
         let mut bad = runner;
         bad.token = hub.token;
         config::save_private(&home, FILE, &bad)?;

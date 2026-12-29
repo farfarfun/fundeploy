@@ -122,6 +122,9 @@ jobs:
           restore-keys: cargo-test-${{ runner.os }}-${{ steps.rust.outputs.ver }}-
 
       - run: cargo test --locked
+      - name: 在交互终端配置 FunFleet Hub 与 Runner
+        if: runner.os == 'Linux'
+        run: bash tests/funfleet_config.sh
       - name: 从正式版验证 FunFleet 的 8820 入口及双角色生命周期
         if: runner.os == 'Linux'
         run: cargo test --locked --test funfleet_service github_release_hub_lifecycle -- --ignored --exact

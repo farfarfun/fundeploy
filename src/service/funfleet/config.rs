@@ -17,6 +17,10 @@ fn default_port() -> u16 {
     8820
 }
 
+pub(super) fn effective_port(hub: Option<&HubConfig>) -> u16 {
+    env::port("FUNFLEET_PORT", hub.map_or_else(default_port, |h| h.port))
+}
+
 pub(super) fn endpoint(raw: &str, hub: bool) -> Result<String> {
     let mut url = Url::parse(raw).map_err(|_| anyhow!("地址无效"))?;
     let (_, rest) = raw.split_once("://").context("请填写完整地址")?;
@@ -265,7 +269,7 @@ pub(super) fn ensure(home: &Path) -> Result<()> {
 #[command(
     name = "fundeploy service funfleet config",
     about = "配置 FunFleet Hub。无参数时进入向导，非交互环境只初始化或校验。",
-    after_help = "令牌不能通过命令行传入。远程访问须自行设置 HTTPS 反向代理和访问控制。"
+    after_help = "用 config --show 只读预览两端，Runner 参数见 fundeploy service funfleet runner config --help。令牌不能通过命令行传入。远程访问须自行设置 HTTPS 反向代理和访问控制。"
 )]
 struct Options {
     /// Hub 在 127.0.0.1 上的监听端口，默认 8820
@@ -321,7 +325,36 @@ impl Options {
     }
 }
 
+pub(super) fn show(home: &Path) -> Result<()> {
+    ui::info(format!("配置文件 {}", home.join(HUB).display()));
+    ui::heading("当前配置 · Hub");
+    let saved = read_optional(home)?;
+    let port = effective_port(saved.as_ref());
+    ui::kv("监听", Some(&format!("127.0.0.1:{port}")));
+    if let Some(hub) = saved {
+        ui::kv("建议入口", hub.url.as_deref().or(Some("本机地址")));
+        ui::kv("所有者令牌", Some("******"));
+        ui::kv(
+            "隔离写入",
+            Some(if hub.writes {
+                "需单次授权"
+            } else {
+                "关闭"
+            }),
+        );
+        for name in hub.runners.keys() {
+            ui::kv("已登记机器", Some(name));
+        }
+    } else {
+        ui::hint("尚未创建 Hub 配置");
+    }
+    Ok(())
+}
+
 pub(super) fn configure(home: &Path, args: &[String]) -> Result<()> {
+    if matches!(args, [arg] if arg == "--show") {
+        return show(home);
+    }
     if matches!(args, [arg] if arg == "--help" || arg == "-h") {
         Options::command().print_help()?;
         return Ok(());
