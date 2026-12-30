@@ -234,8 +234,12 @@ pub trait Daemon {
         false
     }
 
+    fn checksums_url<'a>(&self, release: &'a github::Release, _asset: &str) -> Option<&'a str> {
+        release.checksums_url()
+    }
+
     /// 切换 `app/` 之前校验解包内容。校验失败时原安装毫发无损。
-    fn validate_staging(&self, _staging: &Path) -> Result<()> {
+    fn validate_staging(&self, _staging: &Path, _version: &str) -> Result<()> {
         Ok(())
     }
 
@@ -289,8 +293,8 @@ pub trait Daemon {
         let downloaded = work.join(&asset_name);
         let got_sha = download::to_file_sha256(&url, &downloaded, &asset_name)?;
 
-        let checksums = release
-            .checksums_url()
+        let checksums = self
+            .checksums_url(&release, &asset_name)
             .and_then(|u| download::get_text(u).ok());
         if self.require_checksum() {
             download::verify_required(&got_sha, checksums.as_deref(), &asset_name)?;
@@ -314,7 +318,7 @@ pub trait Daemon {
             }
             archive::make_executable(&bin)?;
         }
-        self.validate_staging(&staging)?;
+        self.validate_staging(&staging, release.version())?;
 
         activate(self, work_dir, release.version())?;
 

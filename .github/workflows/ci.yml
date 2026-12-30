@@ -4,13 +4,20 @@ on:
   push:
     branches: ["**"]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      funfleet_run:
+        description: FunFleet 主线候选运行编号（仅验证 macOS 个人版）
+        required: true
+        type: string
 
 # 最小权限：本工作流只读代码。
 permissions:
   contents: read
+  actions: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 env:
@@ -18,6 +25,7 @@ env:
 
 jobs:
   lint:
+    if: github.event_name != 'workflow_dispatch'
     name: fmt + clippy (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
@@ -51,6 +59,7 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
 
   msrv:
+    if: github.event_name != 'workflow_dispatch'
     name: msrv
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -90,6 +99,7 @@ jobs:
       - run: cargo +${{ steps.msrv.outputs.version }} check --locked --all-targets
 
   test:
+    if: github.event_name != 'workflow_dispatch'
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
@@ -130,6 +140,7 @@ jobs:
         run: cargo test --locked --test funfleet_service github_release_hub_lifecycle -- --ignored --exact
 
   build:
+    if: github.event_name != 'workflow_dispatch'
     name: build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -190,6 +201,7 @@ jobs:
           fi
 
   shellcheck:
+    if: github.event_name != 'workflow_dispatch'
     name: shellcheck
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -204,3 +216,44 @@ jobs:
           mapfile -t files < <(git ls-files '*.sh')
           echo "检查 ${#files[@]} 个文件"
           shellcheck --severity=warning --format=gcc "${files[@]}"
+
+  funfleet-macos:
+    if: github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, platform: macos-arm64 }
+          - { os: macos-15-intel, platform: macos-x64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 核对 FunFleet 主线候选、架构和附件摘要
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.funfleet_run }}
+          PLATFORM: ${{ matrix.platform }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUN" =~ ^[1-9][0-9]*$ ]]
+          repo=farfarfun/funfleet-dev
+          sha="$(gh api "repos/$repo/actions/runs/$RUN" | jq -er '
+            select(.head_repository.full_name=="farfarfun/funfleet-dev" and
+                   .head_branch=="master" and .path==".github/workflows/candidate.yml")
+            | .head_sha')"
+          cd "$RUNNER_TEMP"
+          gh run download "$RUN" -R "$repo" -n "funfleet-public-$PLATFORM-$sha"
+          name="funfleet-$PLATFORM"
+          [[ "$(shasum -a 256 "$name.tar.gz")" == "$(cat "$name.sha256")" ]]
+          version="$(tar -xOf "$name.tar.gz" artifacts.json | jq -er --arg sha "$sha" '
+            select(.workspace==$sha and .platform==env.PLATFORM and (.run|tostring)==env.RUN and
+            .client==.cli and .role=="candidate") | .cli')"
+          [[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
+          echo "FUNFLEET_TEST_VERSION=$version" >> "$GITHUB_ENV"
+          echo "FUNFLEET_TEST_ARCHIVE=$RUNNER_TEMP/$name.tar.gz" >> "$GITHUB_ENV"
+      - name: 验证 macOS 的 8820 入口、Hub 和 Runner 生命周期
+        run: cargo test --locked --test funfleet_service github_release_hub_lifecycle -- --ignored --exact

@@ -224,7 +224,7 @@ impl Daemon for Casdoor {
         true
     }
 
-    fn validate_staging(&self, staging: &std::path::Path) -> Result<()> {
+    fn validate_staging(&self, staging: &std::path::Path, _version: &str) -> Result<()> {
         if !staging.join("web/build").is_dir() {
             bail!("Casdoor 发行包缺少 web/build，无法提供登录页面");
         }

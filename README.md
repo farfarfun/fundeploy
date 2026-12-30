@@ -358,10 +358,10 @@ Linux SSH 会话提示 `Failed to connect to bus: No medium found` 时，升级�
 
 #### FunFleet
 
-支持 Linux x86_64。每台机器安装一次，从 [FunFleet 正式版](https://github.com/farfarfun/funfleet/releases/tag/v0.1.0) 下载轻量包并核对 SHA-256。安装包含 Hub、Web 和 CLI，无需 Docker。使用前可用 `fundeploy service` 确认列表里有 `funfleet`。
+支持 Linux x86_64 和 macOS（Apple Silicon、Intel）。每台机器安装一次，从 [FunFleet 正式版](https://github.com/farfarfun/funfleet/releases/latest) 自动选择对应轻量包并核对 SHA-256。macOS 需要提供对应架构附件的 v0.2.0 或更新版本，请使用原生架构的 FunDeploy。安装包含 Hub、Web 和 CLI，无需 Docker。使用前可用 `fundeploy service` 确认列表里有 `funfleet`。
 
 ```bash
-fundeploy service funfleet install --version 0.1.0
+fundeploy service funfleet install
 fundeploy service funfleet config       # 选择 Hub 或 Runner
 fundeploy service funfleet config --show  # 只读预览，隐藏凭据
 fundeploy service funfleet hub start

@@ -1,4 +1,4 @@
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![cfg(any(all(target_os = "linux", target_arch = "x86_64"), target_os = "macos"))]
 
 use serde_json::Value;
 use std::fs;
@@ -37,7 +37,10 @@ impl Fleet {
             .env("HOME", self.home.path())
             .env(
                 "PATH",
-                format!("{}:/usr/bin:/bin", self.home.path().display()),
+                format!(
+                    "{}:/usr/bin:/bin:/usr/sbin:/sbin",
+                    self.home.path().display()
+                ),
             )
             .current_dir(self.home.path())
             .arg("service");
@@ -103,7 +106,7 @@ impl Fleet {
         // 离线用例只检查安装布局和进程归属，意外启动占位程序会立即退出。
         fs::create_dir_all(self.root.join("app/web")).unwrap();
         fs::write(self.root.join("app/web/index.html"), "FunFleet").unwrap();
-        fs::copy("/bin/false", self.root.join("app/funfleet")).unwrap();
+        fs::copy("/usr/bin/false", self.root.join("app/funfleet")).unwrap();
         fs::write(self.root.join("version"), "0.1.0\n").unwrap();
     }
 
@@ -354,6 +357,21 @@ fn refuses_to_take_over_an_unrelated_listener() {
     fs::remove_file(pid_file).unwrap();
 }
 
+fn argv(pid: u32) -> String {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let mut system = System::new();
+    let id = Pid::from_u32(pid);
+    let fields = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always);
+    system.refresh_processes_specifics(ProcessesToUpdate::Some(&[id]), false, fields);
+    system
+        .process(id)
+        .unwrap()
+        .cmd()
+        .join(std::ffi::OsStr::new("\0"))
+        .into_string()
+        .unwrap()
+}
+
 fn check_runner_registration(fleet: &Fleet, http: &ureq::Agent, auth: &Value) {
     let socket = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = socket.local_addr().unwrap();
@@ -391,7 +409,7 @@ echo 'codex-cli 0.154.0'
     let pid = fleet.pid("runner");
     fleet.run(&["runner", "start"], true);
     assert_eq!(pid, fleet.pid("runner"));
-    let argv = fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap();
+    let argv = argv(pid);
     no_secrets(auth, &argv);
     assert!(argv.split('\0').any(|arg| arg == "runner"));
     assert!(argv.split('\0').any(|arg| arg == root));
@@ -453,12 +471,28 @@ echo 'codex-cli 0.154.0'
 }
 
 #[test]
-#[ignore = "从 GitHub 下载 FunFleet 0.1.0 发行包，在单独的 Linux 作业运行"]
+#[ignore = "在独立作业运行 FunFleet 发行包或已校验的 macOS 候选包"]
 fn github_release_hub_lifecycle() {
     let fleet = Fleet::new();
     let addr = SocketAddr::from(([127, 0, 0, 1], 8820));
     drop(TcpListener::bind(addr).expect("独立作业需要空闲的默认端口 8820"));
-    fleet.run(&["install", "--version", "0.1.0"], true);
+    let version = std::env::var("FUNFLEET_TEST_VERSION").unwrap_or_else(|_| {
+        if cfg!(target_os = "macos") {
+            "0.2.0".into()
+        } else {
+            "0.1.0".into()
+        }
+    });
+    if let Some(package) = std::env::var_os("FUNFLEET_TEST_ARCHIVE") {
+        let path = PathBuf::from(package);
+        fleet.run(&["config"], true);
+        let app = fleet.root.join("app");
+        fundeploy::common::archive::untar_gz(&path, &app, 0).unwrap();
+        fundeploy::common::archive::make_executable(&app.join("funfleet")).unwrap();
+        fs::write(fleet.root.join("version"), &version).unwrap();
+    } else {
+        fleet.run(&["install", "--version", &version], true);
+    }
     assert!(fleet.root.join("app/funfleet").is_file());
     assert!(fleet.root.join("app/web/index.html").is_file());
     let auth = fleet.config();
@@ -480,12 +514,36 @@ fn github_release_hub_lifecycle() {
     fleet.run(&["start"], true);
     assert_eq!(first, fleet.pid("hub"));
     let status = fleet.run(&["status"], true);
-    assert!(status.contains("0.1.0") && status.contains(&addr.to_string()));
-    let argv = fs::read_to_string(format!("/proc/{first}/cmdline")).unwrap();
+    assert!(status.contains(&version) && status.contains(&addr.to_string()));
+    let argv = argv(first);
     no_secrets(&auth, &argv);
     assert!(argv.split('\0').any(|arg| arg == "hub"));
     // 若监听 0.0.0.0，此处无法在另一个回环地址绑定同一端口。
+    #[cfg(target_os = "linux")]
     assert!(TcpListener::bind(("127.0.0.2", addr.port())).is_ok());
+    #[cfg(target_os = "macos")]
+    {
+        let output = Command::new("/usr/sbin/lsof")
+            .args([
+                "-nP",
+                "-a",
+                "-p",
+                &first.to_string(),
+                "-iTCP",
+                "-sTCP:LISTEN",
+                "-Fn",
+            ])
+            .output()
+            .unwrap();
+        let listeners = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            listeners
+                .lines()
+                .filter(|l| l.starts_with('n'))
+                .collect::<Vec<_>>(),
+            [format!("n{addr}")]
+        );
+    }
 
     let http = ureq::AgentBuilder::new()
         .redirects(0)

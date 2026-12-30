@@ -645,7 +645,7 @@ impl Daemon for Frp {
         true
     }
 
-    fn validate_staging(&self, staging: &Path) -> Result<()> {
+    fn validate_staging(&self, staging: &Path, _version: &str) -> Result<()> {
         if self.path().try_exists()? {
             validate(&read_config(&self.path())?, self.server)?;
             self.verify(staging, &self.path())?;
@@ -745,7 +745,7 @@ mod tests {
             assert!(original.contains("initial"));
             let edited = original.replace("initial", "changed");
             std::fs::write(&file, &edited).unwrap();
-            service.validate_staging(&app).unwrap();
+            service.validate_staging(&app, "0.72.1").unwrap();
             service.post_install().unwrap();
             assert_eq!(std::fs::read_to_string(file).unwrap(), edited);
         }

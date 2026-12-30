@@ -6,7 +6,11 @@ use super::{
     daemon::{Daemon, DaemonSpec, Github, Proc},
     uninstall_env_var, Extra, START_TIMEOUT,
 };
-use crate::common::{cmd, env, port, proc};
+use crate::common::{
+    cmd, env, github,
+    platform::{Arch, Os, Platform},
+    port, proc,
+};
 use crate::ui;
 use anyhow::{bail, ensure, Context, Result};
 use std::{
@@ -19,7 +23,15 @@ use std::{
 pub(super) struct Funfleet(DaemonSpec, Option<runner::Runner>);
 
 const HOST: &str = "127.0.0.1";
-const ASSET: &str = "funfleet-linux-x64.tar.gz";
+
+fn package_platform(platform: Platform) -> Option<&'static str> {
+    match (platform.os, platform.arch) {
+        (Os::Linux, Arch::X86_64) => Some("linux-x64"),
+        (Os::MacOs, Arch::Aarch64) => Some("macos-arm64"),
+        (Os::MacOs, Arch::X86_64) => Some("macos-x64"),
+        (Os::Linux, Arch::Aarch64) => None,
+    }
+}
 
 fn stable_version(version: &str) -> bool {
     let mut parts = version.strip_prefix('v').unwrap_or(version).split('.');
@@ -43,12 +55,11 @@ impl Funfleet {
         .args(vec!["hub".into(), "--no-relay".into()]);
         let github = Github {
             repo: "farfarfun/funfleet".into(),
-            asset: Box::new(|tag, _| {
-                if stable_version(tag) {
-                    ASSET.into()
-                } else {
-                    String::new()
-                }
+            asset: Box::new(|tag, platform| {
+                package_platform(platform)
+                    .filter(|_| stable_version(tag))
+                    .map(|name| format!("funfleet-{name}.tar.gz"))
+                    .unwrap_or_default()
             }),
             strip: 0,
             binary_name: "funfleet".into(),
@@ -182,12 +193,12 @@ impl Daemon for Funfleet {
 
     fn prepare_install(&self, version: Option<&str>) -> Result<()> {
         ensure!(
-            cfg!(all(target_os = "linux", target_arch = "x86_64")),
-            "FunFleet 个人版目前仅支持 Linux x86_64"
+            package_platform(Platform::current()?).is_some(),
+            "FunFleet 个人版支持 Linux x86_64 和 macOS（Apple Silicon 或 Intel）"
         );
         ensure!(
             version.is_none_or(stable_version),
-            "请使用正式版本号，例如 0.1.0"
+            "请使用正式版本号，例如 0.2.0"
         );
         self.check_paths()?;
         ensure!(
@@ -201,7 +212,21 @@ impl Daemon for Funfleet {
         true
     }
 
-    fn validate_staging(&self, staging: &Path) -> Result<()> {
+    fn checksums_url<'a>(&self, release: &'a github::Release, asset: &str) -> Option<&'a str> {
+        if release.draft || release.prerelease {
+            return None;
+        }
+        let name = if asset == "funfleet-linux-x64.tar.gz" {
+            "SHA256SUMS".into()
+        } else {
+            format!("{}.sha256", asset.strip_suffix(".tar.gz")?)
+        };
+        release
+            .asset(&name)
+            .map(|a| a.browser_download_url.as_str())
+    }
+
+    fn validate_staging(&self, staging: &Path, version: &str) -> Result<()> {
         for item in [
             "funfleet",
             "web/index.html",
@@ -216,9 +241,18 @@ impl Daemon for Funfleet {
         }
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(staging.join("artifacts.json"))?)?;
+        let platform = package_platform(Platform::current()?).context("无对应的 FunFleet 构件")?;
+        // 已发布的 Linux 包没有 platform 字段，macOS 必须明确标识架构。
+        ensure!(
+            manifest["platform"] == platform
+                || (platform == "linux-x64" && manifest.get("platform").is_none()),
+            "FunFleet 构件平台不符，需要 {platform}"
+        );
         ensure!(
             manifest["role"] == "candidate"
-                && manifest["cli"].as_str().is_some_and(stable_version)
+                && stable_version(version)
+                && manifest["cli"] == version
+                && manifest["client"] == version
                 && manifest["workspace"].as_str().is_some_and(
                     |sha| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
                 ),
@@ -314,14 +348,18 @@ impl Daemon for Funfleet {
         if proc::protected(pid).is_some() || !proc::is_alive(pid) {
             return None;
         }
-        let exe = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+        let mut system = System::new();
+        let id = Pid::from_u32(pid as u32);
+        let fields = ProcessRefreshKind::nothing()
+            .with_exe(UpdateKind::Always)
+            .with_environ(UpdateKind::Always);
+        system.refresh_processes_specifics(ProcessesToUpdate::Some(&[id]), false, fields);
+        let process = system.process(id)?;
         let expected = self.0.app_dir().join(&p.bin).canonicalize().ok()?;
         let marker = format!("FUNDEPLOY_SERVICE_PID_FILE={}", file.display());
-        (exe == expected
-            && fs::read(format!("/proc/{pid}/environ"))
-                .ok()?
-                .split(|b| *b == 0)
-                .any(|var| var == marker.as_bytes()))
+        (process.exe()?.canonicalize().ok()? == expected
+            && process.environ().iter().any(|var| var == marker.as_str()))
         .then_some(pid)
     }
 
@@ -440,5 +478,90 @@ impl Daemon for Funfleet {
             "token" => config::token(&self.0.home, args),
             _ => bail!("未知 FunFleet 动作 {name}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn platform_assets_require_their_own_checksums() {
+        let fleet = Funfleet::new();
+        let asset = &fleet.0.source.asset;
+        for (os, arch, suffix, sums) in [
+            (Os::Linux, Arch::X86_64, "linux-x64", "SHA256SUMS"),
+            (
+                Os::MacOs,
+                Arch::Aarch64,
+                "macos-arm64",
+                "funfleet-macos-arm64.sha256",
+            ),
+            (
+                Os::MacOs,
+                Arch::X86_64,
+                "macos-x64",
+                "funfleet-macos-x64.sha256",
+            ),
+        ] {
+            let platform = Platform { os, arch };
+            let name = asset("v0.2.0", platform);
+            assert_eq!(name, format!("funfleet-{suffix}.tar.gz"));
+            assert!(asset("v0.2.0-rc.1", platform).is_empty());
+            let mut release: github::Release = serde_json::from_value(serde_json::json!({
+                "tag_name": "v0.2.0",
+                "assets": [{"name": "SHA256SUMS", "browser_download_url": "SHA256SUMS"}]
+            }))
+            .unwrap();
+            if os == Os::MacOs {
+                assert_eq!(fleet.checksums_url(&release, &name), None);
+                release.assets.push(github::Asset {
+                    name: sums.into(),
+                    browser_download_url: sums.into(),
+                });
+            }
+            assert_eq!(fleet.checksums_url(&release, &name), Some(sums));
+            release.prerelease = true;
+            assert_eq!(fleet.checksums_url(&release, &name), None);
+        }
+        assert!(asset(
+            "0.2.0",
+            Platform {
+                os: Os::Linux,
+                arch: Arch::Aarch64
+            }
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn staged_manifest_must_match_release_and_platform() -> Result<()> {
+        let Some(platform) = package_platform(Platform::current()?) else {
+            return Ok(());
+        };
+        let fleet = Funfleet::new();
+        let dir = tempfile::tempdir()?;
+        let app = dir.path();
+        fs::create_dir(app.join("web"))?;
+        for file in ["funfleet", "web/index.html", "web/main.dart.js"] {
+            fs::write(app.join(file), "")?;
+        }
+        let path = app.join("artifacts.json");
+        let mut manifest = serde_json::json!({
+            "role": "candidate", "cli": "0.2.0", "client": "0.2.0", "workspace": "a".repeat(40)
+        });
+        fs::write(&path, manifest.to_string())?;
+        assert_eq!(
+            fleet.validate_staging(app, "0.2.0").is_ok(),
+            platform == "linux-x64"
+        );
+        manifest["platform"] = platform.into();
+        fs::write(&path, manifest.to_string())?;
+        fleet.validate_staging(app, "0.2.0")?;
+        assert!(fleet.validate_staging(app, "0.2.1").is_err());
+        manifest["platform"] = "other".into();
+        fs::write(&path, manifest.to_string())?;
+        assert!(fleet.validate_staging(app, "0.2.0").is_err());
+        Ok(())
     }
 }
