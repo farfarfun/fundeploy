@@ -3,6 +3,11 @@
 版本号以 `Cargo.toml` 里的 `version` 为准；发布由推同版本的 `v*` tag 触发（见
 `.github/workflows/release.yml`），因此「有 tag ＝ 已发布」。
 
+## [0.3.47] - 2026-12-30
+
+- `fundeploy service funfleet` 支持 macOS Apple Silicon 和 Intel。安装 FunFleet v0.2.0 及以上版本时，自动选择本机架构的轻量包，核对摘要、版本和平台。
+- macOS 可分别管理 Hub 和只读 Runner。Hub 默认监听 `127.0.0.1:8820`，停止服务前核对进程归属。
+
 ## [0.3.46] - 2026-12-30
 
 - 所有服务新增统一的 `config` 入口。向导先列出配置文件完整路径、当前值、默认值和未设置项，对口令、令牌和连接串打码。用 `config --show` 只查看配置。
